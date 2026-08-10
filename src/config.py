@@ -77,7 +77,7 @@ class LLMConfig(BaseModel):
 class TTSConfig(BaseModel):
     """Text-to-Speech configuration."""
     provider: str = "edge-tts"
-    voice: str = "en-US-GuyNeural"
+    voice: str = "en-US-SteffanNeural"
     rate: str = "+0%"
     volume: str = "+0%"
     pitch: str = "+0Hz"
@@ -199,6 +199,13 @@ class JobsConfig(BaseModel):
     auto_archive_after_days: int = 30
 
 
+class LLMSettings(BaseModel):
+    """Configuration for the LLM API (OpenAI compatible)."""
+    base_url: str = "https://api.groq.com/openai/v1"
+    api_key: str = ""
+    model: str = "llama-3.3-70b-versatile"
+
+
 # =============================================================================
 # Root Settings
 # =============================================================================
@@ -208,6 +215,7 @@ class Settings(BaseModel):
     app: AppConfig = Field(default_factory=AppConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
+    llm_api: LLMSettings = Field(default_factory=LLMSettings)
     tts: TTSConfig = Field(default_factory=TTSConfig)
     video: VideoConfig = Field(default_factory=VideoConfig)
     brand: BrandConfig = Field(default_factory=BrandConfig)
@@ -225,6 +233,8 @@ class Settings(BaseModel):
     linkedin_client_id: str = ""
     linkedin_client_secret: str = ""
     linkedin_access_token: str = ""
+    rapidapi_key: str = ""
+    rapidapi_host: str = ""
     authorized_user_ids: list[int] = Field(default_factory=list)
     app_secret_key: str = ""
     project_root: Path = PROJECT_ROOT
@@ -264,6 +274,10 @@ def _load_env_secrets() -> dict[str, Any]:
         secrets["linkedin_access_token"] = li_token
     if app_key := os.getenv("APP_SECRET_KEY"):
         secrets["app_secret_key"] = app_key
+    if rapidapi_key := os.getenv("RAPIDAPI_KEY"):
+        secrets["rapidapi_key"] = rapidapi_key
+    if rapidapi_host := os.getenv("RAPIDAPI_HOST"):
+        secrets["rapidapi_host"] = rapidapi_host
 
     # Parse comma-separated user IDs
     if user_ids_str := os.getenv("AUTHORIZED_USER_IDS"):
@@ -273,6 +287,18 @@ def _load_env_secrets() -> dict[str, Any]:
             ]
         except ValueError:
             secrets["authorized_user_ids"] = []
+
+    # LLM API configuration
+    llm_api_conf = {}
+    if base_url := os.getenv("LLM_BASE_URL"):
+        llm_api_conf["base_url"] = base_url
+    if api_key := os.getenv("LLM_API_KEY"):
+        llm_api_conf["api_key"] = api_key
+    if model_name := os.getenv("LLM_MODEL"):
+        llm_api_conf["model"] = model_name
+        
+    if llm_api_conf:
+        secrets["llm_api"] = llm_api_conf
 
     return secrets
 

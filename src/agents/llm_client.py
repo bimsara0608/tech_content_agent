@@ -1,0 +1,92 @@
+"""
+LLM Client for Tech Content Agent.
+
+This module provides a provider-agnostic interface to Large Language Models.
+By default, it uses the OpenAI API specification, which allows it to connect to:
+- Local Ollama servers (http://localhost:11434/v1)
+- Groq Cloud (https://api.groq.com/openai/v1)
+- OpenAI API
+
+It enforces structured JSON output using Pydantic schemas.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Type, TypeVar, Any
+from pydantic import BaseModel
+from openai import AsyncOpenAI
+import traceback
+
+from src.logger import get_logger
+from src.config import Settings
+
+logger = get_logger(__name__)
+
+T = TypeVar('T', bound=BaseModel)
+
+
+class LLMClient:
+    """Wrapper around AsyncOpenAI for structured JSON generation."""
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        
+        # We use the standard OpenAI client, but point it to wherever 
+        # LLM_BASE_URL tells us to go (Ollama, Groq, etc.)
+        self.client = AsyncOpenAI(
+            base_url=settings.llm_api.base_url,
+            api_key=settings.llm_api.api_key or "sk-dummy" # Ollama requires a string, even if dummy
+        )
+        self.model = settings.llm_api.model
+
+    async def generate_structured(
+        self, 
+        system_prompt: str, 
+        user_prompt: str, 
+        response_model: Type[T]
+    ) -> T:
+        """
+        Generate a strictly structured JSON response that matches the given Pydantic model.
+        """
+        
+        # We append a strong instruction for the LLM to output pure JSON
+        full_system_prompt = (
+            f"{system_prompt}\n\n"
+            f"IMPORTANT: You MUST respond with ONLY a valid JSON object. "
+            f"Do NOT wrap it in Markdown formatting (no ```json or ```). "
+            f"Your output must strictly adhere to this JSON schema:\n"
+            f"{json.dumps(response_model.model_json_schema(), indent=2)}"
+        )
+        
+        logger.info(f"Sending request to LLM (Model: {self.model})")
+        
+        try:
+            response = await self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": full_system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                # response_format={"type": "json_object"} ensures the LLM tries to output JSON
+                response_format={"type": "json_object"},
+                temperature=0.7,
+                max_tokens=4000
+            )
+            
+            content = response.choices[0].message.content.strip()
+            logger.info("Received response from LLM")
+            
+            # 1. Parse the string into a Python Dictionary
+            data_dict = json.loads(content)
+            
+            # 2. Validate the Dictionary against our Pydantic Model
+            validated_data = response_model(**data_dict)
+            return validated_data
+            
+        except json.JSONDecodeError as e:
+            logger.error(f"LLM did not return valid JSON. Content received:\n{content}")
+            raise ValueError(f"Failed to parse LLM output as JSON: {e}")
+        except Exception as e:
+            logger.error(f"LLM generation failed: {traceback.format_exc()}")
+            raise

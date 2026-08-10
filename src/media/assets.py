@@ -1,0 +1,105 @@
+"""
+Asset Manager.
+
+Responsible for downloading the background video from either:
+1. The original platform (HTTP download)
+2. Telegram (Manual fallback upload)
+"""
+
+from __future__ import annotations
+
+import os
+import json
+import httpx
+import aiosqlite
+from pathlib import Path
+
+from telegram.ext import ContextTypes
+
+from src.logger import get_logger
+from src.config import Settings
+
+logger = get_logger(__name__)
+
+class AssetManager:
+    """Manages downloading and storing raw media assets."""
+
+    def __init__(self, settings: Settings, context: ContextTypes.DEFAULT_TYPE = None):
+        self.settings = settings
+        self.db_path = settings.paths.db_file
+        self.assets_dir = Path(settings.paths.assets_dir)
+        self.assets_dir.mkdir(parents=True, exist_ok=True)
+        self.context = context # Needed to download from Telegram
+
+    async def fetch_source_media(self, job_id: str) -> tuple[str, str]:
+        """
+        Looks up the source media for the job and downloads it.
+        Returns a tuple of (local_path, media_type) where media_type is 'video' or 'image'.
+        """
+        logger.info(f"AssetManager fetching source media for Job {job_id}")
+        
+        # 1. Look up the media references from the DB
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute("SELECT source_media_refs FROM content_jobs WHERE id = ?", (job_id,))
+            row = await cursor.fetchone()
+            
+            if not row or not row["source_media_refs"]:
+                raise ValueError(f"No media references found for Job {job_id}")
+                
+            refs = json.loads(row["source_media_refs"])
+            
+        if not refs:
+            raise ValueError(f"Media references array is empty for Job {job_id}")
+            
+        # Try to find a video, fallback to image
+        media_url = None
+        media_type = None
+        
+        for ref in refs:
+            if ref.get("type") == "video":
+                media_url = ref.get("url")
+                media_type = "video"
+                break
+                
+        if not media_url:
+            for ref in refs:
+                if ref.get("type") == "image":
+                    media_url = ref.get("url")
+                    media_type = "image"
+                    break
+                    
+        if not media_url:
+            raise ValueError(f"No usable media found in references for Job {job_id}")
+            
+        # Determine extension based on type
+        ext = ".mp4" if media_type == "video" else ".jpg"
+        output_path = self.assets_dir / f"{job_id}_source{ext}"
+        
+        # 2. Download from Telegram if it's a fallback video
+        if media_url.startswith("telegram://"):
+            if not self.context:
+                raise ValueError("AssetManager needs Telegram Context to download fallback videos.")
+                
+            file_id = media_url.replace("telegram://", "")
+            logger.info(f"Downloading fallback video {file_id} from Telegram")
+            
+            # Use python-telegram-bot to get the file
+            tg_file = await self.context.bot.get_file(file_id)
+            await tg_file.download_to_drive(custom_path=output_path)
+            
+        # 3. Download from HTTP if it's a scraped video
+        elif media_url.startswith("http"):
+            logger.info(f"Downloading media from {media_url}")
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                response = await client.get(media_url, follow_redirects=True)
+                response.raise_for_status()
+                
+                with open(output_path, "wb") as f:
+                    for chunk in response.iter_bytes(chunk_size=8192):
+                        f.write(chunk)
+        else:
+            raise ValueError(f"Unknown media URL format: {media_url}")
+            
+        logger.info(f"Successfully downloaded source media to {output_path.name}")
+        return str(output_path), media_type

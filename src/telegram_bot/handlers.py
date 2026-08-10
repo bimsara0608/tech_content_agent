@@ -1,0 +1,459 @@
+"""
+Telegram bot handlers for Tech Content Agent.
+
+This module contains the functions that respond to user commands and messages.
+"""
+
+from __future__ import annotations
+
+from telegram import Update
+from telegram.ext import ContextTypes
+
+from src.logger import get_logger, set_correlation_id
+
+logger = get_logger(__name__)
+
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Handle the /start command.
+    
+    This is the first thing that runs when a user starts a chat with the bot.
+    We check if the user is authorized before responding.
+    """
+    # 1. We create a unique correlation ID for this interaction so we can track it in logs
+    set_correlation_id(f"start-{update.effective_user.id}")
+    
+    # 2. Extract the user ID from the incoming update
+    user_id = update.effective_user.id
+    logger.info(f"Received /start from user {user_id}")
+
+    # 3. Check authorization (we pull authorized users from bot_data which we set in bot.py)
+    authorized_users: list[int] = context.bot_data.get("authorized_users", [])
+    
+    if user_id not in authorized_users:
+        logger.warning(f"Unauthorized access attempt by {user_id}")
+        await update.message.reply_text("⛔ Sorry, you are not authorized to use this bot.")
+        return
+
+    # 4. If authorized, greet the user
+    welcome_message = (
+        "👋 Welcome to Tech Content Agent V1!\n\n"
+        "I am your personal AI video production assistant.\n"
+        "To get started, simply paste a link from Facebook, Instagram, LinkedIn, or TikTok."
+    )
+    await update.message.reply_text(welcome_message)
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Handle regular text messages (URLs or fallback captions).
+    """
+    user_id = update.effective_user.id
+    authorized_users: list[int] = context.bot_data.get("authorized_users", [])
+    settings = context.bot_data.get("settings")
+    
+    if user_id not in authorized_users:
+        return  # Silently ignore unauthorized users
+
+    text = update.message.text.strip()
+    logger.info(f"Received message from {user_id}: {text}")
+    
+    # We need the job manager to interact with the database
+    from src.telegram_bot.job_manager import JobManager
+    from src.state.machine import JobState
+    from src.adapters.router import router
+    from src.logger import set_correlation_id
+    import uuid
+    
+    job_manager = JobManager(settings)
+    
+    # Check if it looks like a URL
+    if text.startswith("http://") or text.startswith("https://"):
+        await update.message.reply_text(f"🔍 Analyzing URL...\n{text}")
+        
+        try:
+            # 1. Identify the platform
+            adapter = router.get_adapter(text)
+            
+            # 2. Create a unique correlation ID and set it for the logger
+            correlation_id = f"job-{uuid.uuid4().hex[:8]}"
+            set_correlation_id(correlation_id)
+            
+            # 3. Create the job in the database (State: RECEIVED)
+            job_id = await job_manager.create_job_from_url(
+                url=text,
+                platform=adapter.platform_name,
+                telegram_chat_id=update.effective_chat.id,
+                telegram_message_id=update.message.message_id,
+                correlation_id=correlation_id
+            )
+            
+            await update.message.reply_text(f"✅ Job Created: `{job_id[-8:]}`\nExtracting metadata...", parse_mode="Markdown")
+            
+            # 3. Transition to INGESTING
+            await job_manager.update_job_state(job_id, JobState.INGESTING)
+            
+            # 4. Extract the data
+            metadata = await adapter.extract(text)
+            
+            # If the platform returned empty data (like Instagram sometimes does)
+            if not metadata.title and not metadata.caption and not metadata.media:
+                raise ValueError("Platform returned empty metadata. Anti-bot protection likely active.")
+            
+            # 5. Save the data and transition to SOURCE_READY
+            await job_manager.save_extracted_metadata(job_id, metadata)
+            await job_manager.update_job_state(job_id, JobState.SOURCE_READY)
+            
+            # 6. Report back to the user
+            response = (
+                f"📝 **Extraction Successful**\n\n"
+                f"**Title:** {metadata.title}\n"
+                f"**Author:** {metadata.author}\n"
+                f"**Media found:** {len(metadata.media)} item(s)\n\n"
+                f"**What should we say about this video?**\n"
+                f"*(Provide your insights, angle, or focus below. Or type 'skip' to auto-generate)*"
+            )
+            await update.message.reply_text(response, parse_mode="Markdown")
+            
+            # 7. Pause and wait for insight
+            context.user_data["waiting_for_insight"] = job_id
+            
+        except ValueError as e:
+            # 7. FAILURE PATH: Transition to NEEDS_USER_INPUT (Manual Fallback)
+            if 'job_id' not in locals():
+                import uuid
+                correlation_id = f"job-{uuid.uuid4().hex[:8]}"
+                set_correlation_id(correlation_id)
+                job_id = await job_manager.create_job_from_url(
+                    url=text,
+                    platform="unknown",
+                    telegram_chat_id=update.effective_chat.id,
+                    telegram_message_id=update.message.message_id,
+                    correlation_id=correlation_id
+                )
+                
+            await job_manager.update_job_state(job_id, JobState.NEEDS_USER_INPUT, error_msg=str(e))
+            
+            # Remember this job in the user's conversational state
+            context.user_data["active_fallback_job"] = job_id
+            context.user_data["fallback_needs"] = {"caption": True, "video": True}
+            
+            safe_error_msg = str(e).replace('*', '').replace('_', '\\_').replace('`', '')
+            await update.message.reply_text(
+                f"❌ **Extraction Failed**\n\n"
+                f"The platform blocked our request or the URL is invalid.\n"
+                f"Error: {safe_error_msg}\n\n"
+                f"⚠️ **MANUAL FALLBACK REQUIRED**\n"
+                f"Please reply to this message with the **caption text**, "
+                f"and then upload the **video** directly to this chat.",
+                parse_mode="Markdown"
+            )
+        except Exception as e:
+            logger.exception("Unexpected error during extraction")
+            if 'job_id' in locals():
+                await job_manager.update_job_state(job_id, JobState.FAILED_RETRYABLE, error_msg=str(e))
+            await update.message.reply_text("❌ An unexpected error occurred while processing the URL.")
+    else:
+        # Check if they are providing manual fallback caption
+        active_job = context.user_data.get("active_fallback_job")
+        needs = context.user_data.get("fallback_needs", {})
+        
+        if active_job and needs.get("caption"):
+            await job_manager.save_fallback_metadata(active_job, caption=text)
+            needs["caption"] = False
+            
+            if not needs.get("video"):
+                # Both received, move to next state
+                await job_manager.update_job_state(active_job, JobState.SOURCE_READY)
+                context.user_data.pop("active_fallback_job")
+                await update.message.reply_text("✅ Caption and Video received! Transitioning to SOURCE_READY.")
+                
+                # Trigger the Editorial Agent
+                await process_editorial_draft(update, context, active_job)
+            else:
+                await update.message.reply_text("✅ Caption saved. Now please upload the Video.")
+        elif job_to_revise := context.user_data.get("waiting_for_revision"):
+            # The user typed a revision request!
+            # We pop it so they don't get stuck in revision state
+            context.user_data.pop("waiting_for_revision")
+            await process_editorial_revision(update, context, job_to_revise, text)
+        elif job_for_insight := context.user_data.get("waiting_for_insight"):
+            # The user provided their insight!
+            context.user_data.pop("waiting_for_insight")
+            insight = None if text.strip().lower() == "skip" else text.strip()
+            await process_editorial_draft(update, context, job_for_insight, user_insight=insight)
+        else:
+            await update.message.reply_text("I only understand URLs right now. Please paste a link!")
+
+
+async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle video uploads for the manual fallback flow."""
+    user_id = update.effective_user.id
+    authorized_users: list[int] = context.bot_data.get("authorized_users", [])
+    
+    if user_id not in authorized_users:
+        return
+        
+    active_job = context.user_data.get("active_fallback_job")
+    needs = context.user_data.get("fallback_needs", {})
+    
+    if not active_job:
+        await update.message.reply_text("I received a video, but I wasn't expecting one. Please paste a URL first!")
+        return
+        
+    if needs.get("video"):
+        # The file_id is a unique identifier on Telegram's servers that we can use to download it later
+        file_id = update.message.video.file_id
+        logger.info(f"Received fallback video for Job {active_job}. File ID: {file_id}")
+        
+        settings = context.bot_data.get("settings")
+        from src.telegram_bot.job_manager import JobManager
+        from src.state.machine import JobState
+        
+        job_manager = JobManager(settings)
+        await job_manager.save_fallback_metadata(active_job, media_file_id=file_id)
+        needs["video"] = False
+        
+        if not needs.get("caption"):
+            await job_manager.update_job_state(active_job, JobState.SOURCE_READY)
+            context.user_data.pop("active_fallback_job")
+            await update.message.reply_text("✅ Video and Caption received! Transitioning to SOURCE_READY.")
+            
+            # Trigger the Editorial Agent
+            await process_editorial_draft(update, context, active_job)
+        else:
+            await update.message.reply_text("✅ Video saved. Now please paste the Caption text.")
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Check the status of the most recent job."""
+    settings = context.bot_data.get("settings")
+    
+    import aiosqlite
+    async with aiosqlite.connect(settings.paths.db_file) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            "SELECT id, source_platform, current_state FROM content_jobs ORDER BY created_at DESC LIMIT 1"
+        )
+        job = await cursor.fetchone()
+        
+        if job:
+            await update.message.reply_text(
+                f"📊 **Recent Job Status**\n\n"
+                f"**ID:** `{job['id'][-8:]}`\n"
+                f"**Platform:** {job['source_platform'].upper()}\n"
+                f"**State:** `{job['current_state']}`",
+                parse_mode="Markdown"
+            )
+        else:
+            await update.message.reply_text("No jobs found in the database yet.")
+
+
+async def history_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """List the last 5 jobs."""
+    settings = context.bot_data.get("settings")
+    
+    import aiosqlite
+    async with aiosqlite.connect(settings.paths.db_file) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            "SELECT id, source_platform, current_state FROM content_jobs ORDER BY created_at DESC LIMIT 5"
+        )
+        jobs = await cursor.fetchall()
+        
+        if jobs:
+            text = "📜 **Recent History**\n\n"
+            for j in jobs:
+                text += f"• `{j['id'][-8:]}` | {j['source_platform'].upper()} | `{j['current_state']}`\n"
+            await update.message.reply_text(text, parse_mode="Markdown")
+        else:
+            await update.message.reply_text("No history found.")
+
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Cancel any active conversational states (like manual fallback)."""
+    active_job = context.user_data.pop("active_fallback_job", None)
+    context.user_data.pop("fallback_needs", None)
+    
+    if active_job:
+        settings = context.bot_data.get("settings")
+        from src.telegram_bot.job_manager import JobManager
+        from src.state.machine import JobState
+        
+        job_manager = JobManager(settings)
+        await job_manager.update_job_state(active_job, JobState.FAILED_RETRYABLE, error_msg="Cancelled by user")
+        
+        await update.message.reply_text(f"🚫 Cancelled manual fallback for job `{active_job[-8:]}`.", parse_mode="Markdown")
+    else:
+        await update.message.reply_text("Nothing to cancel right now!")
+
+async def process_editorial_draft(update: Update, context: ContextTypes.DEFAULT_TYPE, job_id: str, user_insight: str = None) -> None:
+    """Helper function to trigger the Editorial Agent and send the draft to the user."""
+    from src.agents.editorial import EditorialAgent
+    from src.state.machine import JobState
+    from src.telegram_bot.job_manager import JobManager
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    
+    settings = context.bot_data.get("settings")
+    job_manager = JobManager(settings)
+    editorial = EditorialAgent(settings)
+    
+    status_msg = await update.message.reply_text("🤖 **Editorial Agent is analyzing the source and writing a script...**", parse_mode="Markdown")
+    
+    try:
+        # Call the LLM to generate the script
+        spec = await editorial.generate_draft(job_id, user_insight=user_insight)
+        
+        # Transition state
+        await job_manager.update_job_state(job_id, JobState.WAITING_CONTENT_APPROVAL)
+        
+        # Format the script nicely for Telegram
+        draft_text = f"📝 **DRAFT READY (Job: `{job_id[-8:]}`)**\n\n"
+        draft_text += f"**Topic:** {spec.topic}\n"
+        draft_text += f"**Angle:** {spec.editorial_angle}\n"
+        draft_text += f"**Hook:** {spec.hook}\n\n"
+        draft_text += "**🎬 Script:**\n"
+        for seg in spec.script:
+            draft_text += f"*{seg.speaker}:* {seg.text}\n"
+            
+        draft_text += "\n**Do you approve this draft?** (Or type your revisions below)"
+        
+        # Add inline buttons (We will implement the handlers for these next)
+        keyboard = [
+            [
+                InlineKeyboardButton("✅ Approve", callback_data=f"approve_{job_id}"),
+                InlineKeyboardButton("✏️ Revise", callback_data=f"revise_{job_id}")
+            ]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        
+        await status_msg.edit_text(draft_text, parse_mode="Markdown", reply_markup=reply_markup)
+        
+        # Remember that this job is waiting for revision text
+        context.user_data["waiting_for_revision"] = job_id
+        
+    except Exception as e:
+        logger.exception(f"Editorial Agent failed for Job {job_id}")
+        await job_manager.update_job_state(job_id, JobState.FAILED_RETRYABLE, error_msg=str(e))
+        await status_msg.edit_text(f"❌ **Editorial Agent Failed**\n\nError: {str(e)}", parse_mode="Markdown")
+
+async def process_editorial_revision(update: Update, context: ContextTypes.DEFAULT_TYPE, job_id: str, instructions: str) -> None:
+    """Helper function to trigger a script revision."""
+    from src.agents.editorial import EditorialAgent
+    from src.state.machine import JobState
+    from src.telegram_bot.job_manager import JobManager
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    
+    settings = context.bot_data.get("settings")
+    job_manager = JobManager(settings)
+    editorial = EditorialAgent(settings)
+    
+    status_msg = await update.message.reply_text("🤖 **Editorial Agent is rewriting the script...**", parse_mode="Markdown")
+    
+    try:
+        # Transition state
+        await job_manager.update_job_state(job_id, JobState.CONTENT_REVISION)
+        
+        # Call the LLM to revise the script
+        spec = await editorial.revise_draft(job_id, instructions)
+        
+        # Transition back to waiting
+        await job_manager.update_job_state(job_id, JobState.WAITING_CONTENT_APPROVAL)
+        
+        # Format the script nicely for Telegram
+        draft_text = f"📝 **REVISED DRAFT (Job: `{job_id[-8:]}`)**\n\n"
+        draft_text += f"**Topic:** {spec.topic}\n"
+        draft_text += f"**Angle:** {spec.editorial_angle}\n"
+        draft_text += f"**Hook:** {spec.hook}\n\n"
+        draft_text += "**🎬 Script:**\n"
+        for seg in spec.script:
+            draft_text += f"*{seg.speaker}:* {seg.text}\n"
+            
+        draft_text += "\n**Do you approve this draft?** (Or type your revisions below)"
+        
+        # Add inline buttons
+        keyboard = [
+            [
+                InlineKeyboardButton("✅ Approve", callback_data=f"approve_{job_id}"),
+                InlineKeyboardButton("✏️ Revise", callback_data=f"revise_{job_id}")
+            ]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        
+        await status_msg.edit_text(draft_text, parse_mode="Markdown", reply_markup=reply_markup)
+        
+        # Remember that this job is waiting for revision text
+        context.user_data["waiting_for_revision"] = job_id
+        
+    except Exception as e:
+        logger.exception(f"Editorial Agent revision failed for Job {job_id}")
+        await job_manager.update_job_state(job_id, JobState.FAILED_RETRYABLE, error_msg=str(e))
+        await status_msg.edit_text(f"❌ **Editorial Agent Revision Failed**\n\nError: {str(e)}", parse_mode="Markdown")
+
+async def process_media_pipeline(chat_id: int, context: ContextTypes.DEFAULT_TYPE, job_id: str) -> None:
+    """Orchestrates the entire Stage 4 Video Rendering Pipeline."""
+    from src.state.machine import JobState
+    from src.telegram_bot.job_manager import JobManager
+    from src.agents.editorial import EditorialAgent
+    from src.media.assets import AssetManager
+    from src.media.tts import VoiceEngine
+    from src.media.planner import ShotPlanner
+    from src.media.renderer import VideoRenderer
+    
+    settings = context.bot_data.get("settings")
+    job_manager = JobManager(settings)
+    
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id, 
+        text="🎬 **Starting Media Pipeline...**\n\n⬇️ Downloading Assets...", 
+        parse_mode="Markdown"
+    )
+    
+    try:
+        await job_manager.update_job_state(job_id, JobState.MEDIA_PLANNING)
+        
+        # 1. Fetch Source Media
+        asset_manager = AssetManager(settings, context)
+        source_media_path, media_type = await asset_manager.fetch_source_media(job_id)
+        
+        # 2. Get latest StorySpec
+        await status_msg.edit_text("🎬 **Media Pipeline**\n\n🎙️ Generating AI Voiceover...", parse_mode="Markdown")
+        editorial = EditorialAgent(settings)
+        spec, _ = await editorial._get_story_spec(job_id)
+        if not spec:
+            raise ValueError(f"No StorySpec found for Job {job_id}")
+            
+        # 3. Generate TTS Audio
+        voice_engine = VoiceEngine(settings)
+        audio_results = await voice_engine.generate_audio(job_id, spec.script)
+        
+        # 4. Build Shot Plan
+        await status_msg.edit_text("🎬 **Media Pipeline**\n\n⏱️ Calculating Timestamps...", parse_mode="Markdown")
+        planner = ShotPlanner(settings)
+        plan = await planner.build_plan(job_id, spec, audio_results, source_media_path, media_type)
+        
+        # 5. Render Video with FFmpeg
+        await job_manager.update_job_state(job_id, JobState.RENDERING)
+        await status_msg.edit_text("🎬 **Media Pipeline**\n\n🔥 Rendering Final Video (this may take a minute)...", parse_mode="Markdown")
+        renderer = VideoRenderer(settings)
+        final_video_path = await renderer.render(plan)
+        
+        # 6. Success! Send the video
+        await job_manager.update_job_state(job_id, JobState.VIDEO_READY_FOR_USER)
+        await status_msg.edit_text("✅ **Video Rendered Successfully!** Sending...", parse_mode="Markdown")
+        
+        with open(final_video_path, 'rb') as video_file:
+            await context.bot.send_video(
+                chat_id=chat_id,
+                video=video_file,
+                caption=f"Here is your final video for `{spec.topic}`!",
+                supports_streaming=True
+            )
+            
+    except Exception as e:
+        logger.exception(f"Media Pipeline failed for Job {job_id}")
+        await job_manager.update_job_state(job_id, JobState.FAILED_RETRYABLE, error_msg=str(e))
+        await status_msg.edit_text(f"❌ Media Pipeline Failed\n\nError: {str(e)}")
+
+

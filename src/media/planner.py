@@ -1,0 +1,125 @@
+"""
+Shot Planner.
+
+Analyzes the generated audio and the StorySpec to build a precise Render Plan.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+from pydantic import BaseModel
+
+from src.logger import get_logger
+from src.config import Settings
+from src.agents.editorial import StorySpec
+
+logger = get_logger(__name__)
+
+class RenderCue(BaseModel):
+    """A specific event in the video timeline."""
+    text: str
+    speaker: str
+    audio_path: str
+    start_time_sec: float
+    end_time_sec: float
+    duration_sec: float
+
+class RenderPlan(BaseModel):
+    """The complete blueprint for FFmpeg to render the video."""
+    job_id: str
+    cues: list[RenderCue]
+    total_duration_sec: float
+    source_media_path: str
+    source_media_type: str
+
+
+class ShotPlanner:
+    """Calculates timestamps and builds the RenderPlan."""
+    
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        
+    async def get_audio_duration(self, filepath: str) -> float:
+        """Uses ffprobe to precisely measure audio duration in seconds."""
+        # ffprobe is part of FFmpeg which we installed via Winget
+        cmd = [
+            "ffprobe", 
+            "-v", "error", 
+            "-show_entries", "format=duration", 
+            "-of", "default=noprint_wrappers=1:nokey=1", 
+            filepath
+        ]
+        
+        try:
+            # We run this in a threadpool so we don't block the async event loop
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE
+            )
+            stdout, stderr = await process.communicate()
+            
+            if process.returncode != 0:
+                logger.error(f"ffprobe failed: {stderr.decode()}")
+                # Fallback estimate if ffprobe fails (2.5 words per second)
+                return 3.0 
+                
+            return float(stdout.decode().strip())
+            
+        except Exception as e:
+            logger.error(f"Failed to run ffprobe: {e}")
+            return 3.0
+            
+    async def build_plan(self, job_id: str, spec: StorySpec, audio_results: list[dict], source_media_path: str, media_type: str) -> RenderPlan:
+        """
+        Calculates the start and end time of every script segment.
+        """
+        logger.info(f"ShotPlanner building RenderPlan for Job {job_id}")
+        
+        cues = []
+        current_time = 0.0
+        
+        for audio_data in audio_results:
+            # Get the exact duration of this MP3
+            duration = await self.get_audio_duration(audio_data["audio_path"])
+            
+            # Split text into chunks of max 4 words, with a newline after 2 words
+            words = audio_data["text"].split()
+            chunks = []
+            for i in range(0, len(words), 4):
+                chunk_words = words[i:i+4]
+                if len(chunk_words) > 2:
+                    # Put a newline in the middle
+                    chunk_text = " ".join(chunk_words[:2]) + "\n" + " ".join(chunk_words[2:])
+                else:
+                    chunk_text = " ".join(chunk_words)
+                chunks.append(chunk_text)
+            
+            if not chunks:
+                continue
+                
+            chunk_duration = duration / len(chunks)
+            
+            for chunk in chunks:
+                cue = RenderCue(
+                    text=chunk,
+                    speaker=audio_data["speaker"],
+                    audio_path=audio_data["audio_path"],
+                    start_time_sec=current_time,
+                    end_time_sec=current_time + chunk_duration,
+                    duration_sec=chunk_duration
+                )
+                cues.append(cue)
+                current_time += chunk_duration
+            
+        plan = RenderPlan(
+            job_id=job_id,
+            cues=cues,
+            total_duration_sec=current_time,
+            source_media_path=source_media_path,
+            source_media_type=media_type
+        )
+        
+        logger.info(f"RenderPlan complete. Total duration: {plan.total_duration_sec:.2f}s")
+        return plan

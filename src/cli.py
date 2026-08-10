@@ -54,9 +54,9 @@ def run():
     click.echo("   Telegram bot starting... (not yet implemented)")
     click.echo("   Press Ctrl+C to stop.")
 
-    # TODO: Stage 2 — Start telegram bot here
-    # from src.telegram_bot.bot import start_bot
-    # start_bot(settings)
+    # Start telegram bot
+    from src.telegram_bot.bot import start_bot
+    start_bot(settings)
 
 
 @main.command("init-db")
