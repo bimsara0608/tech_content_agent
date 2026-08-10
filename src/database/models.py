@@ -382,7 +382,7 @@ def verify_database(db_path: str | Path) -> dict:
 
         # Get all tables
         tables = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            "SELECT name FROM sqlite_master WHERE type='table' AND name != 'sqlite_sequence' ORDER BY name"
         ).fetchall()
         table_names = [t[0] for t in tables]
 
