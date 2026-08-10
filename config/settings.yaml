@@ -1,0 +1,179 @@
+# =============================================================================
+# Tech Content Agent V1 — Application Configuration
+# =============================================================================
+# Non-secret configuration values. Secrets go in .env
+# =============================================================================
+
+app:
+  name: "Tech Content Agent"
+  version: "0.1.0"
+  debug: false
+  log_level: "INFO"  # DEBUG, INFO, WARNING, ERROR
+  log_format: "json"  # json or text
+
+# --- Paths ---
+paths:
+  data_dir: "data"
+  assets_dir: "data/assets"
+  renders_dir: "data/renders"
+  db_dir: "data/db"
+  brand_dir: "brand"
+  db_file: "data/db/tech_content_agent.db"
+
+# --- LLM Configuration ---
+llm:
+  provider: "ollama"  # ollama (local)
+  model: "phi4-mini"
+  fallback_model: "qwen3:4b"
+  temperature: 0.7
+  max_tokens: 2048
+  timeout_seconds: 120
+  # Context window management
+  max_context_length: 4096
+
+# --- TTS Configuration ---
+tts:
+  provider: "edge-tts"
+  voice: "en-US-GuyNeural"  # Male, natural-sounding
+  # Alternative voices:
+  # en-US-JennyNeural (female)
+  # en-US-AriaNeural (female, conversational)
+  # en-US-ChristopherNeural (male, formal)
+  rate: "+0%"  # Speed adjustment: -50% to +100%
+  volume: "+0%"
+  pitch: "+0Hz"
+  output_format: "audio-24khz-96kbitrate-mono-mp3"
+
+# --- Video Configuration ---
+video:
+  # Output specifications
+  width: 1080
+  height: 1920
+  fps: 30
+  aspect_ratio: "9:16"
+  
+  # Duration targets (seconds)
+  min_duration: 20
+  max_duration: 60
+  target_duration: 35
+  
+  # Encoding
+  video_codec: "libx264"
+  audio_codec: "aac"
+  video_bitrate: "4M"
+  audio_bitrate: "192k"
+  pixel_format: "yuv420p"
+  preset: "medium"  # ultrafast, fast, medium, slow
+  
+  # Safe zones (percentage from edge)
+  safe_zone_top: 10
+  safe_zone_bottom: 15  # Extra space for platform UI elements
+  safe_zone_left: 5
+  safe_zone_right: 5
+  
+  # Text overlay defaults
+  font_size_title: 56
+  font_size_body: 40
+  font_size_caption: 36
+  font_color: "#FFFFFF"
+  font_outline_color: "#000000"
+  font_outline_width: 2
+  
+  # Attribution
+  attribution_position: "bottom_left"
+  attribution_font_size: 28
+  attribution_opacity: 0.8
+
+# --- Brand Identity ---
+brand:
+  channel_name: ""  # Set your channel name
+  logo_path: "brand/logo/logo.png"
+  watermark_opacity: 0.3
+  watermark_position: "top_right"
+  # Colors (hex) — update with your brand colors
+  primary_color: "#E94560"
+  secondary_color: "#1A1A2E"
+  accent_color: "#0F3460"
+  text_color: "#FFFFFF"
+  background_color: "#16213E"
+
+# --- Editorial Voice ---
+editorial:
+  # Persona description for LLM prompts
+  persona: >
+    Bimsara Gunawardana — Mechatronics/Instrumentation engineer.
+    Background in parallel arm robotics, Mars rover projects, 3D printing,
+    SolidWorks, and mechanical design. Speaks from an engineer's perspective.
+  
+  tone: "concise, technically literate, curious, natural, non-hype-driven"
+  
+  # Content guardrails
+  max_script_words: 150  # ~60 seconds at natural pace
+  min_script_words: 50   # ~20 seconds
+  
+  # Uncertainty language patterns
+  uncertainty_phrases:
+    - "appears to"
+    - "the demonstration shows"
+    - "according to the source"
+    - "based on the available information"
+    - "the creators claim"
+
+# --- Source Adapters ---
+adapters:
+  # User-Agent for metadata fetching
+  user_agent: "TechContentAgent/0.1 (metadata-fetch)"
+  request_timeout: 15  # seconds
+  max_retries: 3
+  
+  # Supported platforms
+  platforms:
+    facebook:
+      enabled: true
+      capabilities: ["metadata", "caption", "author"]
+      # Note: Video download requires manual fallback
+    instagram:
+      enabled: true
+      capabilities: ["metadata", "caption", "author"]
+    linkedin:
+      enabled: true
+      capabilities: ["metadata", "caption", "author"]
+    tiktok:
+      enabled: true
+      capabilities: ["metadata", "caption", "author"]
+
+# --- Publishing ---
+publishing:
+  youtube:
+    enabled: true
+    default_privacy: "private"  # private, unlisted, public
+    default_category: "28"  # Science & Technology
+    shorts_hashtag: true  # Add #Shorts to title
+    max_title_length: 100
+    max_description_length: 5000
+  
+  linkedin:
+    enabled: true
+    max_caption_length: 3000
+    include_hashtags: true
+    max_hashtags: 5
+
+# --- Review Gates ---
+review:
+  # Enable/disable individual gates
+  gate_a_source_integrity: true
+  gate_b_editorial_integrity: true
+  gate_c_media_integrity: true
+  gate_d_platform_risk: true
+  gate_e_user_approval: true  # Always true, cannot be disabled
+  
+  # Thresholds
+  max_source_overlap_percent: 30  # Originality check
+  min_audio_level_db: -30
+  max_audio_level_db: -3
+
+# --- Job Management ---
+jobs:
+  max_concurrent: 1  # Single user, process one at a time
+  retention_days: -1  # -1 = keep forever
+  auto_archive_after_days: 30

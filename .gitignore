@@ -1,0 +1,67 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Environment variables (NEVER commit secrets)
+.env
+*.env.local
+
+# Database files
+data/db/*.db
+data/db/*.db-journal
+data/db/*.db-wal
+
+# Rendered media (too large for git)
+data/renders/*
+!data/renders/.gitkeep
+
+# Downloaded source assets
+data/assets/*
+!data/assets/.gitkeep
+
+# Temporary files
+*.tmp
+*.bak
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Docker volumes
+docker-data/
+
+# OAuth credentials (NEVER commit)
+client_secrets.json
+token.pickle
+*.pickle
+
+# Brand assets that are too large
+brand/logo/*.psd
+brand/fonts/*.otf
+brand/fonts/*.ttf
+
+# Test artifacts
+tests/output/
+.coverage
+htmlcov/

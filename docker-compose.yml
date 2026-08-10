@@ -1,0 +1,92 @@
+# =============================================================================
+# Tech Content Agent V1 — Docker Compose
+# =============================================================================
+# Services:
+#   - app: Main application (Telegram bot + pipeline)
+#   - ollama: Local LLM server (GPU-accelerated)
+# =============================================================================
+
+services:
+  # ---------------------------------------------------------------------------
+  # Main Application
+  # ---------------------------------------------------------------------------
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tech-content-agent
+    restart: unless-stopped
+    
+    env_file:
+      - .env
+    
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+      - PYTHONUNBUFFERED=1
+    
+    volumes:
+      # Persist data across container restarts
+      - ./data:/app/data
+      # Brand assets
+      - ./brand:/app/brand
+      # Mount config for easy editing
+      - ./config:/app/config
+      # OAuth credentials (mounted, not copied into image)
+      - ./client_secrets.json:/app/client_secrets.json:ro
+    
+    depends_on:
+      ollama:
+        condition: service_started
+    
+    networks:
+      - tca-network
+
+  # ---------------------------------------------------------------------------
+  # Ollama — Local LLM Server
+  # ---------------------------------------------------------------------------
+  ollama:
+    image: ollama/ollama:latest
+    container_name: tech-content-ollama
+    restart: unless-stopped
+    
+    # GPU access for NVIDIA GTX 1660 Super
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    
+    volumes:
+      # Persist downloaded models
+      - ollama-models:/root/.ollama
+    
+    ports:
+      - "11434:11434"
+    
+    networks:
+      - tca-network
+    
+    # Pull the default model on first start
+    # Run manually: docker exec tech-content-ollama ollama pull phi4-mini
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+# =============================================================================
+# Volumes
+# =============================================================================
+volumes:
+  ollama-models:
+    driver: local
+
+# =============================================================================
+# Networks
+# =============================================================================
+networks:
+  tca-network:
+    driver: bridge

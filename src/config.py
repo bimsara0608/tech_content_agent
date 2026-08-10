@@ -1,0 +1,336 @@
+"""
+Configuration management for Tech Content Agent.
+
+Loads settings from:
+1. config/settings.yaml (application config)
+2. .env file (secrets and environment-specific overrides)
+
+Usage:
+    from src.config import get_settings
+    settings = get_settings()
+    print(settings.llm.model)
+"""
+
+from __future__ import annotations
+
+import os
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+import yaml
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+
+
+# =============================================================================
+# Determine project root directory
+# =============================================================================
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+# =============================================================================
+# Pydantic Settings Models
+# =============================================================================
+
+class AppConfig(BaseModel):
+    """Top-level application settings."""
+    name: str = "Tech Content Agent"
+    version: str = "0.1.0"
+    debug: bool = False
+    log_level: str = "INFO"
+    log_format: str = "json"
+
+
+class PathsConfig(BaseModel):
+    """File system paths."""
+    data_dir: str = "data"
+    assets_dir: str = "data/assets"
+    renders_dir: str = "data/renders"
+    db_dir: str = "data/db"
+    brand_dir: str = "brand"
+    db_file: str = "data/db/tech_content_agent.db"
+
+    def resolve(self, project_root: Path) -> "PathsConfig":
+        """Resolve all paths relative to project root."""
+        return PathsConfig(
+            data_dir=str(project_root / self.data_dir),
+            assets_dir=str(project_root / self.assets_dir),
+            renders_dir=str(project_root / self.renders_dir),
+            db_dir=str(project_root / self.db_dir),
+            brand_dir=str(project_root / self.brand_dir),
+            db_file=str(project_root / self.db_file),
+        )
+
+
+class LLMConfig(BaseModel):
+    """LLM / Ollama configuration."""
+    provider: str = "ollama"
+    model: str = "phi4-mini"
+    fallback_model: str = "qwen3:4b"
+    temperature: float = 0.7
+    max_tokens: int = 2048
+    timeout_seconds: int = 120
+    max_context_length: int = 4096
+
+
+class TTSConfig(BaseModel):
+    """Text-to-Speech configuration."""
+    provider: str = "edge-tts"
+    voice: str = "en-US-GuyNeural"
+    rate: str = "+0%"
+    volume: str = "+0%"
+    pitch: str = "+0Hz"
+    output_format: str = "audio-24khz-96kbitrate-mono-mp3"
+
+
+class VideoConfig(BaseModel):
+    """Video rendering configuration."""
+    width: int = 1080
+    height: int = 1920
+    fps: int = 30
+    aspect_ratio: str = "9:16"
+    min_duration: int = 20
+    max_duration: int = 60
+    target_duration: int = 35
+    video_codec: str = "libx264"
+    audio_codec: str = "aac"
+    video_bitrate: str = "4M"
+    audio_bitrate: str = "192k"
+    pixel_format: str = "yuv420p"
+    preset: str = "medium"
+    safe_zone_top: int = 10
+    safe_zone_bottom: int = 15
+    safe_zone_left: int = 5
+    safe_zone_right: int = 5
+    font_size_title: int = 56
+    font_size_body: int = 40
+    font_size_caption: int = 36
+    font_color: str = "#FFFFFF"
+    font_outline_color: str = "#000000"
+    font_outline_width: int = 2
+    attribution_position: str = "bottom_left"
+    attribution_font_size: int = 28
+    attribution_opacity: float = 0.8
+
+
+class BrandConfig(BaseModel):
+    """Brand identity configuration."""
+    channel_name: str = ""
+    logo_path: str = "brand/logo/logo.png"
+    watermark_opacity: float = 0.3
+    watermark_position: str = "top_right"
+    primary_color: str = "#E94560"
+    secondary_color: str = "#1A1A2E"
+    accent_color: str = "#0F3460"
+    text_color: str = "#FFFFFF"
+    background_color: str = "#16213E"
+
+
+class EditorialConfig(BaseModel):
+    """Editorial voice and guardrails."""
+    persona: str = ""
+    tone: str = "concise, technically literate, curious, natural, non-hype-driven"
+    max_script_words: int = 150
+    min_script_words: int = 50
+    uncertainty_phrases: list[str] = Field(default_factory=lambda: [
+        "appears to",
+        "the demonstration shows",
+        "according to the source",
+        "based on the available information",
+        "the creators claim",
+    ])
+
+
+class PlatformAdapterConfig(BaseModel):
+    """Configuration for a single source platform adapter."""
+    enabled: bool = True
+    capabilities: list[str] = Field(default_factory=lambda: ["metadata", "caption", "author"])
+
+
+class AdaptersConfig(BaseModel):
+    """Source adapter configuration."""
+    user_agent: str = "TechContentAgent/0.1 (metadata-fetch)"
+    request_timeout: int = 15
+    max_retries: int = 3
+    platforms: dict[str, PlatformAdapterConfig] = Field(default_factory=dict)
+
+
+class YouTubePublishConfig(BaseModel):
+    """YouTube publishing configuration."""
+    enabled: bool = True
+    default_privacy: str = "private"
+    default_category: str = "28"
+    shorts_hashtag: bool = True
+    max_title_length: int = 100
+    max_description_length: int = 5000
+
+
+class LinkedInPublishConfig(BaseModel):
+    """LinkedIn publishing configuration."""
+    enabled: bool = True
+    max_caption_length: int = 3000
+    include_hashtags: bool = True
+    max_hashtags: int = 5
+
+
+class PublishingConfig(BaseModel):
+    """Publishing configuration."""
+    youtube: YouTubePublishConfig = Field(default_factory=YouTubePublishConfig)
+    linkedin: LinkedInPublishConfig = Field(default_factory=LinkedInPublishConfig)
+
+
+class ReviewConfig(BaseModel):
+    """Review gate configuration."""
+    gate_a_source_integrity: bool = True
+    gate_b_editorial_integrity: bool = True
+    gate_c_media_integrity: bool = True
+    gate_d_platform_risk: bool = True
+    gate_e_user_approval: bool = True
+    max_source_overlap_percent: int = 30
+    min_audio_level_db: int = -30
+    max_audio_level_db: int = -3
+
+
+class JobsConfig(BaseModel):
+    """Job management configuration."""
+    max_concurrent: int = 1
+    retention_days: int = -1
+    auto_archive_after_days: int = 30
+
+
+# =============================================================================
+# Root Settings
+# =============================================================================
+
+class Settings(BaseModel):
+    """Root settings object combining all configuration sections."""
+    app: AppConfig = Field(default_factory=AppConfig)
+    paths: PathsConfig = Field(default_factory=PathsConfig)
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    tts: TTSConfig = Field(default_factory=TTSConfig)
+    video: VideoConfig = Field(default_factory=VideoConfig)
+    brand: BrandConfig = Field(default_factory=BrandConfig)
+    editorial: EditorialConfig = Field(default_factory=EditorialConfig)
+    adapters: AdaptersConfig = Field(default_factory=AdaptersConfig)
+    publishing: PublishingConfig = Field(default_factory=PublishingConfig)
+    review: ReviewConfig = Field(default_factory=ReviewConfig)
+    jobs: JobsConfig = Field(default_factory=JobsConfig)
+
+    # --- Secrets (loaded from .env) ---
+    telegram_bot_token: str = ""
+    ollama_host: str = "http://ollama:11434"
+    ollama_model: str = ""
+    youtube_client_secrets_file: str = "client_secrets.json"
+    linkedin_client_id: str = ""
+    linkedin_client_secret: str = ""
+    linkedin_access_token: str = ""
+    authorized_user_ids: list[int] = Field(default_factory=list)
+    app_secret_key: str = ""
+    project_root: Path = PROJECT_ROOT
+
+
+# =============================================================================
+# Loading Logic
+# =============================================================================
+
+def _load_yaml(path: Path) -> dict[str, Any]:
+    """Load and parse a YAML configuration file."""
+    if not path.exists():
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
+def _load_env_secrets() -> dict[str, Any]:
+    """Load secrets from .env file into a dict."""
+    load_dotenv(PROJECT_ROOT / ".env")
+
+    secrets: dict[str, Any] = {}
+
+    if token := os.getenv("TELEGRAM_BOT_TOKEN"):
+        secrets["telegram_bot_token"] = token
+    if host := os.getenv("OLLAMA_HOST"):
+        secrets["ollama_host"] = host
+    if model := os.getenv("OLLAMA_MODEL"):
+        secrets["ollama_model"] = model
+    if yt_secrets := os.getenv("YOUTUBE_CLIENT_SECRETS_FILE"):
+        secrets["youtube_client_secrets_file"] = yt_secrets
+    if li_id := os.getenv("LINKEDIN_CLIENT_ID"):
+        secrets["linkedin_client_id"] = li_id
+    if li_secret := os.getenv("LINKEDIN_CLIENT_SECRET"):
+        secrets["linkedin_client_secret"] = li_secret
+    if li_token := os.getenv("LINKEDIN_ACCESS_TOKEN"):
+        secrets["linkedin_access_token"] = li_token
+    if app_key := os.getenv("APP_SECRET_KEY"):
+        secrets["app_secret_key"] = app_key
+
+    # Parse comma-separated user IDs
+    if user_ids_str := os.getenv("AUTHORIZED_USER_IDS"):
+        try:
+            secrets["authorized_user_ids"] = [
+                int(uid.strip()) for uid in user_ids_str.split(",") if uid.strip()
+            ]
+        except ValueError:
+            secrets["authorized_user_ids"] = []
+
+    return secrets
+
+
+def load_settings(
+    yaml_path: Path | None = None,
+    project_root: Path | None = None,
+) -> Settings:
+    """
+    Load settings from YAML config file and .env secrets.
+
+    Args:
+        yaml_path: Path to the YAML config file. Defaults to config/settings.yaml.
+        project_root: Project root directory. Defaults to auto-detected.
+
+    Returns:
+        Fully populated Settings object.
+    """
+    root = project_root or PROJECT_ROOT
+
+    if yaml_path is None:
+        yaml_path = root / "config" / "settings.yaml"
+
+    # Load YAML config
+    yaml_data = _load_yaml(yaml_path)
+
+    # Load .env secrets
+    env_secrets = _load_env_secrets()
+
+    # Merge: YAML config + env secrets + project root
+    merged = {**yaml_data, **env_secrets, "project_root": root}
+
+    # Build settings
+    settings = Settings(**merged)
+
+    # Resolve paths to absolute
+    settings.paths = settings.paths.resolve(root)
+
+    # Override Ollama model from env if set
+    if settings.ollama_model:
+        settings.llm.model = settings.ollama_model
+
+    return settings
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Get cached settings singleton."""
+    return load_settings()
+
+
+def ensure_directories(settings: Settings) -> None:
+    """Create all required data directories if they don't exist."""
+    dirs = [
+        settings.paths.data_dir,
+        settings.paths.assets_dir,
+        settings.paths.renders_dir,
+        settings.paths.db_dir,
+    ]
+    for dir_path in dirs:
+        Path(dir_path).mkdir(parents=True, exist_ok=True)
