@@ -58,12 +58,17 @@ class LinkedInAdapter(SourceAdapter):
         title = info.get("title")
         description = info.get("description", "")
         image_url = info.get("thumbnail")
-        author = "LinkedIn User"
+        author = info.get("uploader") or info.get("channel") or "LinkedIn User"
         
-        # If the title has " | ", author is sometimes embedded there
+        # Sometimes author is embedded in the title as "Author Name | LinkedIn"
+        # or title is something like "Topic | 15 comments"
         if title and " | " in title:
             parts = title.split(" | ")
-            author = parts[-1].strip()
+            potential_author = parts[-1].strip()
+            # If the last part is clearly not a name (like '15 comments'), ignore it
+            if "comment" not in potential_author.lower() and "reaction" not in potential_author.lower() and "linkedin" not in potential_author.lower():
+                if author == "LinkedIn User":
+                    author = potential_author
             title = parts[0].strip()
 
         # yt-dlp automatically resolves the best video URL natively!
