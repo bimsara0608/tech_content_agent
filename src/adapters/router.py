@@ -29,7 +29,7 @@ class URLRouter:
         self._routes: dict[re.Pattern, type[SourceAdapter]] = {
             re.compile(r"https?://(?:www\.)?linkedin\.com/.*"): LinkedInAdapter,
             re.compile(r"https?://(?:www\.)?instagram\.com/.*"): InstagramAdapter,
-            re.compile(r"https?://(?:www\.)?tiktok\.com/.*"): TikTokAdapter,
+            re.compile(r"https?://(?:www\.|vt\.|vm\.)?tiktok\.com/.*"): TikTokAdapter,
             re.compile(r"https?://(?:www\.)?facebook\.com/.*"): FacebookAdapter,
             re.compile(r"https?://fb\.watch/.*"): FacebookAdapter,
             re.compile(r"https?://(?:www\.)?youtube\.com/.*"): YouTubeAdapter,
