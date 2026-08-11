@@ -91,6 +91,12 @@ class LLMClient:
             # 1. Parse the string into a Python Dictionary
             data_dict = json.loads(content)
             
+            # Handle the edge case where the LLM wrapped the JSON object in a list
+            if isinstance(data_dict, list) and len(data_dict) == 1 and isinstance(data_dict[0], dict):
+                data_dict = data_dict[0]
+            elif not isinstance(data_dict, dict):
+                raise ValueError(f"Expected a JSON object, but got {type(data_dict).__name__}")
+                
             # 2. Validate the Dictionary against our Pydantic Model
             validated_data = response_model(**data_dict)
             return validated_data
