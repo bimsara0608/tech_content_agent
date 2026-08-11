@@ -114,15 +114,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await job_manager.update_job_state(job_id, JobState.SOURCE_READY)
             
             # 6. Report back to the user
+            import html
             response = (
-                f"📝 **Extraction Successful**\n\n"
-                f"**Title:** {metadata.title}\n"
-                f"**Author:** {metadata.author}\n"
-                f"**Media found:** {len(metadata.media)} item(s)\n\n"
-                f"**What should we say about this video?**\n"
-                f"*(Provide your insights, angle, or focus below. Or type 'skip' to auto-generate)*"
+                f"📝 <b>Extraction Successful</b>\n\n"
+                f"<b>Title:</b> {html.escape(metadata.title or 'N/A')}\n"
+                f"<b>Author:</b> {html.escape(metadata.author or 'N/A')}\n"
+                f"<b>Media found:</b> {len(metadata.media)} item(s)\n\n"
+                f"<b>What should we say about this video?</b>\n"
+                f"<i>(Provide your insights, angle, or focus below. Or type 'skip' to auto-generate)</i>"
             )
-            await update.message.reply_text(response, parse_mode="Markdown")
+            await update.message.reply_text(response, parse_mode="HTML")
             
             # 7. Pause and wait for insight
             context.user_data["waiting_for_insight"] = job_id
