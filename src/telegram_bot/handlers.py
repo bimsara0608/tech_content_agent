@@ -72,6 +72,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     
     # Check if it looks like a URL
     if text.startswith("http://") or text.startswith("https://"):
+        # Clear any dangling conversational states so they don't intercept future messages
+        context.user_data.pop("active_fallback_job", None)
+        context.user_data.pop("fallback_needs", None)
+        context.user_data.pop("waiting_for_revision", None)
+        context.user_data.pop("waiting_for_insight", None)
+        
         await update.message.reply_text(f"🔍 Analyzing URL...\n{text}")
         
         try:
