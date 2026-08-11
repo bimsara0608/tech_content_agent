@@ -112,6 +112,9 @@ class VideoConfig(BaseModel):
     attribution_position: str = "bottom_left"
     attribution_font_size: int = 28
     attribution_opacity: float = 0.8
+    # Background audio ducking (original video audio mixed under narration)
+    enable_background_audio: bool = True
+    background_audio_volume: float = 0.15  # 15% of original video volume
 
 
 class BrandConfig(BaseModel):
