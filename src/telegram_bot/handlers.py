@@ -7,6 +7,7 @@ This module contains the functions that respond to user commands and messages.
 from __future__ import annotations
 
 import asyncio
+import html
 from telegram import Update
 from telegram.ext import ContextTypes
 

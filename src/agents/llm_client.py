@@ -68,11 +68,12 @@ class LLMClient:
             f"{json.dumps(response_model.model_json_schema(), indent=2)}"
         )
         
-        logger.info(f"Sending request to LLM (Model: {self.model})")
+        model_to_use = self.settings.llm_api.model
+        logger.info(f"Sending request to LLM (Model: {model_to_use})")
         
         try:
             response = await self.client.chat.completions.create(
-                model=self.model,
+                model=model_to_use,
                 messages=[
                     {"role": "system", "content": full_system_prompt},
                     {"role": "user", "content": user_prompt}
@@ -106,7 +107,7 @@ class LLMClient:
                 s = float(match.group(3)) if match.group(3) else 0.0
                 wait_seconds = (h * 3600) + (m * 60) + s
             
-            logger.warning(f"Rate limit hit on {self.model}. Parsing wait time: {wait_seconds}s")
+            logger.warning(f"Rate limit hit on {model_to_use}. Parsing wait time: {wait_seconds}s")
             raise RateLimitFallbackError(wait_seconds, self.settings.llm_api.fallback_model) from e
         except Exception as e:
             logger.error(f"LLM generation failed: {traceback.format_exc()}")
