@@ -15,6 +15,7 @@ from src.adapters.platforms.linkedin import LinkedInAdapter
 from src.adapters.platforms.facebook import FacebookAdapter
 from src.adapters.platforms.instagram import InstagramAdapter
 from src.adapters.platforms.tiktok import TikTokAdapter
+from src.adapters.platforms.youtube import YouTubeAdapter
 from src.logger import get_logger
 
 logger = get_logger(__name__)
@@ -31,6 +32,8 @@ class URLRouter:
             re.compile(r"https?://(?:www\.)?tiktok\.com/.*"): TikTokAdapter,
             re.compile(r"https?://(?:www\.)?facebook\.com/.*"): FacebookAdapter,
             re.compile(r"https?://fb\.watch/.*"): FacebookAdapter,
+            re.compile(r"https?://(?:www\.)?youtube\.com/.*"): YouTubeAdapter,
+            re.compile(r"https?://youtu\.be/.*"): YouTubeAdapter,
         }
 
     def get_adapter(self, url: str) -> SourceAdapter:
