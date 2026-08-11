@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import os
 import uuid
+import asyncio
+import subprocess
 import edge_tts
 from pathlib import Path
 
@@ -16,6 +18,27 @@ from src.config import Settings
 from src.agents.editorial import ScriptSegment
 
 logger = get_logger(__name__)
+
+
+async def _get_audio_duration(filepath: str) -> float:
+    """Use ffprobe to get actual audio duration in seconds."""
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        filepath,
+    ]
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        stdout, _ = await process.communicate()
+        if process.returncode == 0:
+            return float(stdout.decode().strip())
+    except Exception:
+        pass
+    return 0.0
+
 
 class VoiceEngine:
     """Handles generating TTS audio for script segments."""
@@ -28,23 +51,20 @@ class VoiceEngine:
     async def generate_audio(self, job_id: str, segments: list[ScriptSegment]) -> list[dict]:
         """
         Generates audio for each script segment.
-        Returns a list of dictionaries containing the segment, audio path, and estimated duration.
+        Returns a list of dictionaries containing the segment, audio path,
+        and actual measured duration via ffprobe.
         """
         logger.info(f"Generating TTS audio for Job {job_id}")
         
         results = []
         
         for idx, segment in enumerate(segments):
-            # We skip non-spoken segments if any (e.g. VISUAL)
             if not segment.text.strip():
                 continue
                 
-            # Create a unique filename for this clip
             filename = f"{job_id}_seg_{idx:03d}_{uuid.uuid4().hex[:6]}.mp3"
             filepath = self.output_dir / filename
             
-            # Configure Edge TTS
-            # Edge TTS requires async execution
             communicate = edge_tts.Communicate(
                 text=segment.text,
                 voice=self.settings.tts.voice,
@@ -53,16 +73,20 @@ class VoiceEngine:
                 pitch=self.settings.tts.pitch
             )
             
-            # Save to file
             await communicate.save(str(filepath))
-            logger.info(f"Saved TTS audio to {filepath.name}")
             
-            # We don't have the exact duration yet (FFmpeg will calculate it during planning)
+            # Measure actual audio duration via ffprobe
+            actual_duration = await _get_audio_duration(str(filepath))
+            logger.info(f"Saved TTS audio to {filepath.name} ({actual_duration:.2f}s)")
+            
             results.append({
                 "segment_index": idx,
                 "speaker": segment.speaker,
                 "text": segment.text,
-                "audio_path": str(filepath)
+                "audio_path": str(filepath),
+                "actual_duration_seconds": actual_duration,
             })
             
+        total_duration = sum(r["actual_duration_seconds"] for r in results)
+        logger.info(f"TTS generation complete. Total audio duration: {total_duration:.2f}s")
         return results

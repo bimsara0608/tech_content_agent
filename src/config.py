@@ -128,7 +128,7 @@ class BrandConfig(BaseModel):
 
 
 class EditorialConfig(BaseModel):
-    """Editorial voice and guardrails."""
+    """Editorial voice and guardrails (V1, kept for backward compat)."""
     persona: str = ""
     tone: str = "concise, technically literate, curious, natural, non-hype-driven"
     max_script_words: int = 150
@@ -140,6 +140,27 @@ class EditorialConfig(BaseModel):
         "based on the available information",
         "the creators claim",
     ])
+
+
+class EditorialV2Config(BaseModel):
+    """V2 duration-aware editorial configuration."""
+    # Speech rate (words per minute) — controls narration length targeting
+    target_wpm: int = 145
+    min_wpm: int = 125
+    max_wpm: int = 165
+
+    # Timing validation tolerance (±10% of target word count)
+    timing_tolerance_percent: int = 10
+
+    # Automatic revision limit if LLM keeps missing timing
+    max_timing_revisions: int = 3
+
+    # For videos shorter than this threshold (seconds), we target a longer narration
+    short_video_threshold: float = 20.0
+
+    # Target narration range for short videos (seconds)
+    min_short_video_target: float = 20.0
+    max_short_video_target: float = 30.0
 
 
 class PlatformAdapterConfig(BaseModel):
@@ -220,6 +241,7 @@ class Settings(BaseModel):
     video: VideoConfig = Field(default_factory=VideoConfig)
     brand: BrandConfig = Field(default_factory=BrandConfig)
     editorial: EditorialConfig = Field(default_factory=EditorialConfig)
+    editorial_v2: EditorialV2Config = Field(default_factory=EditorialV2Config)
     adapters: AdaptersConfig = Field(default_factory=AdaptersConfig)
     publishing: PublishingConfig = Field(default_factory=PublishingConfig)
     review: ReviewConfig = Field(default_factory=ReviewConfig)

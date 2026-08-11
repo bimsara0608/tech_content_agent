@@ -1,14 +1,24 @@
 """
-Editorial Agent.
+Editorial Agent V2.
 
-This agent uses the LLM Client to read raw SourceMetadata and generate 
-a structured StorySpec (the video script and visual plan).
+Production-grade editorial system with:
+- Duration-aware narration generation (video duration → target words)
+- Programmatic timing validation loop (Python controls word count, not LLM)
+- Structured attribution model (uploader vs original creator are separate)
+- Automatic revision on timing failure (max 3 attempts)
+- Natural story structure with ending quality check
+- Backward-compatible DB loading (old StorySpec records still work)
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
+import subprocess
 import aiosqlite
+from math import ceil
+from typing import Optional
 from pydantic import BaseModel, Field
 from datetime import datetime
 
@@ -18,195 +28,770 @@ from src.agents.llm_client import LLMClient
 
 logger = get_logger(__name__)
 
+
 # =============================================================================
-# Pydantic Output Models (This forces the LLM to return this exact structure)
+# Utility Functions
 # =============================================================================
+
+def count_words(text: str) -> int:
+    """
+    Count spoken words in narration text.
+    Only counts actual word tokens; ignores punctuation-only tokens.
+    This is the single authoritative word-counting function.
+    """
+    if not text:
+        return 0
+    # Strip common punctuation and split on whitespace
+    tokens = re.findall(r"[A-Za-z0-9''\-]+", text)
+    return len(tokens)
+
+
+def count_script_words(script: list["ScriptSegment"]) -> int:
+    """Count total spoken words across all script segments."""
+    return sum(count_words(seg.text) for seg in script)
+
+
+def estimate_duration_seconds(word_count: int, wpm: int) -> float:
+    """Estimate narration duration from word count and speech rate."""
+    if wpm <= 0:
+        return 0.0
+    return (word_count / wpm) * 60.0
+
+
+def calculate_target_duration(
+    video_duration: float,
+    cfg: "EditorialV2Config",
+) -> float:
+    """
+    Determine the narration target duration based on source video length.
+
+    If the video is short (< short_video_threshold), the narration
+    is stretched to fill min_short_video_target..max_short_video_target seconds.
+    The exact target is proportionally capped so very short clips don't
+    unnecessarily pad all the way to 30 s.
+    """
+    if video_duration >= cfg.short_video_threshold:
+        return video_duration
+
+    # For short clips: pick a target proportional to clip length, capped
+    # e.g. 5s → ~22s, 14s → ~20s
+    raw_target = cfg.min_short_video_target + (
+        (video_duration / cfg.short_video_threshold)
+        * (cfg.max_short_video_target - cfg.min_short_video_target)
+    )
+    return round(max(cfg.min_short_video_target, min(raw_target, cfg.max_short_video_target)), 1)
+
+
+def calculate_loop_count(source_duration: float, target_output_duration: float) -> int:
+    """Calculate how many times the source video must loop to cover the narration."""
+    if source_duration <= 0:
+        return 1
+    return max(1, ceil(target_output_duration / source_duration))
+
+
+async def get_video_duration(video_path: str) -> float:
+    """
+    Use ffprobe to measure the duration of a video file in seconds.
+    Raises ValueError if duration cannot be determined.
+    """
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        video_path,
+    ]
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate()
+        if process.returncode != 0:
+            raise ValueError(f"ffprobe error: {stderr.decode().strip()}")
+        duration = float(stdout.decode().strip())
+        return duration
+    except (ValueError, OSError) as e:
+        raise ValueError(f"Cannot determine video duration from '{video_path}': {e}")
+
+
+# =============================================================================
+# V2 Pydantic Output Models
+# =============================================================================
+
+class AttributionSpec(BaseModel):
+    """
+    Structured attribution separating the post uploader from the original creator.
+    The LLM must never hallucinate; if evidence is absent, fields are null.
+    """
+    post_uploader: Optional[str] = Field(
+        None, description="Account/channel that published the post"
+    )
+    original_creator: Optional[str] = Field(
+        None, description="Person or entity who built/developed the technology"
+    )
+    original_organization: Optional[str] = Field(
+        None, description="University, lab, or company that developed the technology"
+    )
+    attribution_type: str = Field(
+        description=(
+            "One of: 'post_uploader', 'original_creator', 'research_organization', "
+            "'company', 'institution', 'unknown'"
+        )
+    )
+    confidence: str = Field(
+        description="Attribution confidence: 'HIGH', 'MEDIUM', or 'LOW'"
+    )
+    evidence: str = Field(
+        description="Direct quote or paraphrase from caption supporting this attribution"
+    )
+
+
+class NarrationSpec(BaseModel):
+    """Python-calculated narration metrics. Fields are set by the application, not the LLM."""
+    language: str = Field(description="ISO language code of the narration, e.g. 'en'")
+    target_duration_seconds: float = Field(description="Target narration length in seconds")
+    estimated_duration_seconds: float = Field(description="Estimated duration based on word count")
+    word_count: int = Field(description="Actual word count of the narration text")
+    target_wpm: int = Field(description="Words-per-minute rate used for estimation")
+    timing_status: str = Field(description="'PASS', 'TOO_SHORT', or 'TOO_LONG'")
+
 
 class ScriptSegment(BaseModel):
-    speaker: str = Field(description="Who is speaking (e.g., 'NARRATOR' or 'HOST')")
-    text: str = Field(description="The exact words to be spoken in the video")
-    
+    """A single spoken segment with numerical timing."""
+    start_time: float = Field(0.0, description="Segment start time in seconds")
+    end_time: float = Field(0.0, description="Segment end time in seconds")
+    speaker: str = Field(description="Speaker identifier, e.g. 'NARRATOR'")
+    text: str = Field(description="Exact words to be spoken")
+
+
 class VisualBeat(BaseModel):
-    timestamp_estimate: str = Field(description="Estimated timing (e.g., '0:00-0:05')")
-    description: str = Field(description="What should be shown on screen during this part of the script")
+    """A visual event in the video timeline."""
+    start_time: float = Field(description="Beat start time in seconds")
+    end_time: float = Field(description="Beat end time in seconds")
+    description: str = Field(description="What is happening on screen during this period")
+
 
 class StorySpec(BaseModel):
-    topic: str = Field(description="A 3-5 word summary of what this video is about")
+    """
+    V2 StorySpec: full editorial specification including attribution,
+    narration timing, and structured script.
+    """
+    topic: str = Field(description="3–5 word summary of the video topic")
     novelty: str = Field(description="Why is this interesting or new?")
-    editorial_angle: str = Field(description="The unique perspective or take on this topic")
-    audience: str = Field(description="Who is this video for?")
-    hook: str = Field(description="The opening hook to grab attention in the first 3 seconds")
-    script: list[ScriptSegment] = Field(description="The word-for-word voiceover script")
-    visual_beats: list[VisualBeat] = Field(description="The visual plan corresponding to the script")
+    editorial_angle: str = Field(description="The unique perspective on this topic")
+    audience: str = Field(description="Target audience for this video")
+    hook: str = Field(description="Opening hook to grab attention in the first 3 seconds")
+    ending_type: str = Field(
+        description=(
+            "The type of ending used: 'practical_takeaway', 'return_to_hook', "
+            "'consequence', or 'simple_conclusion'"
+        )
+    )
 
+    attribution: AttributionSpec = Field(description="Structured source attribution")
+    script: list[ScriptSegment] = Field(description="Word-for-word voiceover script")
+    visual_beats: list[VisualBeat] = Field(description="Visual timeline corresponding to script")
+
+    # NarrationSpec is populated by Python after generation, not by the LLM.
+    # We store it on the model so it travels through the pipeline cleanly.
+    narration: Optional[NarrationSpec] = Field(None, description="Python-calculated narration metrics")
+
+
+# =============================================================================
+# LLM Output Schema (subset that the LLM actually fills in)
+# =============================================================================
+
+class _LLMStorySpec(BaseModel):
+    """
+    Restricted schema passed to the LLM. Python-controlled fields
+    (narration timing) are excluded to prevent the LLM from inventing them.
+    """
+    topic: str
+    novelty: str
+    editorial_angle: str
+    audience: str
+    hook: str
+    ending_type: str
+    attribution: AttributionSpec
+    script: list[ScriptSegment]
+    visual_beats: list[VisualBeat]
+
+
+# =============================================================================
+# Editorial Agent V2
+# =============================================================================
 
 class EditorialAgent:
-    """Agent responsible for writing the video script."""
+    """
+    V2 Editorial Agent.
+
+    Responsibilities:
+    - Determine target narration duration from video duration
+    - Generate narration via LLM
+    - Validate word count and timing in Python
+    - Automatically revise up to max_timing_revisions times
+    - Save versioned StorySpecs
+    - Support user-driven revision (with timing validation)
+    """
 
     def __init__(self, settings: Settings):
         self.settings = settings
         self.llm = LLMClient(settings)
         self.db_path = settings.paths.db_file
+        self.cfg = settings.editorial_v2
 
-    async def generate_draft(self, job_id: str, user_insight: str = None) -> StorySpec:
+    # =========================================================================
+    # Public API
+    # =========================================================================
+
+    async def generate_draft(
+        self,
+        job_id: str,
+        user_insight: Optional[str] = None,
+        video_path: Optional[str] = None,
+    ) -> StorySpec:
         """
-        Reads the source metadata from the database, prompts the LLM to write a script,
-        and saves the new StorySpec back to the database.
+        Generate a V2 StorySpec for the given job.
+
+        Pipeline:
+          1. Fetch source metadata from DB
+          2. Determine video duration (from video_path or DB)
+          3. Calculate target duration and word count
+          4. Generate narration via LLM
+          5. Validate timing in Python (auto-revise up to max_timing_revisions)
+          6. Validate ending quality
+          7. Save StorySpec to DB
+          8. Return final StorySpec
         """
-        logger.info(f"EditorialAgent starting draft generation for Job {job_id}")
-        
-        # 1. Fetch the source metadata from the database
+        logger.info(f"[Editorial V2] Starting draft generation for Job {job_id}")
+
+        # 1. Fetch metadata
+        platform, author, caption = await self._fetch_metadata(job_id)
+
+        # 2. Get video duration
+        video_duration = await self._resolve_video_duration(job_id, video_path)
+        logger.info(f"[Editorial V2] Video duration: {video_duration:.1f}s")
+
+        # 3. Calculate targets
+        target_duration = calculate_target_duration(video_duration, self.cfg)
+        target_words = round(target_duration * self.cfg.target_wpm / 60)
+        tolerance_words = round(target_words * self.cfg.timing_tolerance_percent / 100)
+        loop_count = calculate_loop_count(video_duration, target_duration)
+
+        logger.info(
+            f"[Editorial V2] Target duration: {target_duration:.1f}s | "
+            f"Target words: {target_words} ± {tolerance_words} | "
+            f"Loop count: {loop_count}"
+        )
+
+        # 4+5. Generate + timing validation loop
+        spec = await self._generate_with_timing_loop(
+            job_id=job_id,
+            platform=platform,
+            author=author,
+            caption=caption,
+            user_insight=user_insight,
+            video_duration=video_duration,
+            target_duration=target_duration,
+            target_words=target_words,
+            tolerance_words=tolerance_words,
+        )
+
+        # 6. Check ending quality (attempt one automatic fix if poor)
+        spec = await self._validate_and_fix_ending(spec, target_duration, target_words, tolerance_words)
+
+        # 7. Attach Python-calculated NarrationSpec
+        actual_words = count_script_words(spec.script)
+        estimated_dur = estimate_duration_seconds(actual_words, self.cfg.target_wpm)
+        timing_status = self._timing_status(actual_words, target_words, tolerance_words)
+
+        spec.narration = NarrationSpec(
+            language="en",
+            target_duration_seconds=target_duration,
+            estimated_duration_seconds=round(estimated_dur, 2),
+            word_count=actual_words,
+            target_wpm=self.cfg.target_wpm,
+            timing_status=timing_status,
+        )
+
+        # 8. Save to DB
+        await self._save_story_spec(
+            job_id=job_id,
+            version=1,
+            spec=spec,
+            source_duration=video_duration,
+            target_output_duration=target_duration,
+            loop_count=loop_count,
+        )
+        await self._save_video_duration(job_id, video_duration)
+
+        logger.info(
+            f"[Editorial V2] Draft complete | Words: {actual_words} | "
+            f"Est duration: {estimated_dur:.1f}s | Status: {timing_status}"
+        )
+        return spec
+
+    async def revise_draft(
+        self,
+        job_id: str,
+        revision_instructions: str,
+    ) -> StorySpec:
+        """
+        Revise an existing StorySpec based on user instructions.
+        Runs through the same timing validation loop after revision.
+        """
+        logger.info(f"[Editorial V2] Starting revision for Job {job_id}")
+
+        latest_spec, latest_version, source_duration, target_duration, loop_count = (
+            await self._get_story_spec_full(job_id)
+        )
+        if not latest_spec:
+            raise ValueError(f"No existing StorySpec found for Job {job_id} to revise.")
+
+        if target_duration is None:
+            target_duration = source_duration or 30.0
+
+        target_words = round(target_duration * self.cfg.target_wpm / 60)
+        tolerance_words = round(target_words * self.cfg.timing_tolerance_percent / 100)
+        actual_words = count_script_words(latest_spec.script)
+        estimated_dur = estimate_duration_seconds(actual_words, self.cfg.target_wpm)
+
+        spec = await self._revise_with_timing_loop(
+            current_spec=latest_spec,
+            revision_instructions=revision_instructions,
+            target_duration=target_duration,
+            target_words=target_words,
+            tolerance_words=tolerance_words,
+            actual_words=actual_words,
+            estimated_dur=estimated_dur,
+        )
+
+        spec = await self._validate_and_fix_ending(spec, target_duration, target_words, tolerance_words)
+
+        new_actual_words = count_script_words(spec.script)
+        new_estimated_dur = estimate_duration_seconds(new_actual_words, self.cfg.target_wpm)
+        timing_status = self._timing_status(new_actual_words, target_words, tolerance_words)
+
+        spec.narration = NarrationSpec(
+            language="en",
+            target_duration_seconds=target_duration,
+            estimated_duration_seconds=round(new_estimated_dur, 2),
+            word_count=new_actual_words,
+            target_wpm=self.cfg.target_wpm,
+            timing_status=timing_status,
+        )
+
+        new_version = latest_version + 1
+        await self._save_story_spec(
+            job_id=job_id,
+            version=new_version,
+            spec=spec,
+            source_duration=source_duration,
+            target_output_duration=target_duration,
+            loop_count=loop_count or 1,
+        )
+
+        logger.info(
+            f"[Editorial V2] Revision complete v{new_version} | "
+            f"Words: {new_actual_words} | Status: {timing_status}"
+        )
+        return spec
+
+    # =========================================================================
+    # Internal Generation & Validation
+    # =========================================================================
+
+    async def _generate_with_timing_loop(
+        self,
+        job_id: str,
+        platform: str,
+        author: str,
+        caption: str,
+        user_insight: Optional[str],
+        video_duration: float,
+        target_duration: float,
+        target_words: int,
+        tolerance_words: int,
+    ) -> StorySpec:
+        """Call the LLM and retry up to max_timing_revisions if timing fails."""
+        system_prompt = self._build_system_prompt()
+        user_prompt = self._build_user_prompt(
+            platform=platform,
+            author=author,
+            caption=caption,
+            user_insight=user_insight,
+            video_duration=video_duration,
+            target_duration=target_duration,
+            target_words=target_words,
+        )
+
+        last_spec = None
+        for attempt in range(1, self.cfg.max_timing_revisions + 2):
+            raw = await self.llm.generate_structured(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                response_model=_LLMStorySpec,
+            )
+            spec = self._llm_to_storyspec(raw)
+            actual_words = count_script_words(spec.script)
+            estimated_dur = estimate_duration_seconds(actual_words, self.cfg.target_wpm)
+            status = self._timing_status(actual_words, target_words, tolerance_words)
+
+            logger.info(
+                f"[Editorial V2] Attempt {attempt} | Words: {actual_words} | "
+                f"Est: {estimated_dur:.1f}s | Status: {status}"
+            )
+
+            last_spec = spec
+            if status == "PASS":
+                break
+
+            if attempt > self.cfg.max_timing_revisions:
+                logger.warning(
+                    f"[Editorial V2] Timing still fails after {self.cfg.max_timing_revisions} revisions. "
+                    f"Using closest result (words={actual_words})."
+                )
+                break
+
+            # Build a targeted timing-correction prompt
+            direction = "shorter" if status == "TOO_LONG" else "longer"
+            delta = abs(actual_words - target_words)
+            user_prompt = self._build_timing_correction_prompt(
+                current_script=spec.script,
+                actual_words=actual_words,
+                estimated_dur=estimated_dur,
+                target_words=target_words,
+                target_duration=target_duration,
+                tolerance_words=tolerance_words,
+                direction=direction,
+                delta=delta,
+                user_insight=user_insight,
+                original_user_prompt=user_prompt,
+            )
+
+        return last_spec
+
+    async def _revise_with_timing_loop(
+        self,
+        current_spec: StorySpec,
+        revision_instructions: str,
+        target_duration: float,
+        target_words: int,
+        tolerance_words: int,
+        actual_words: int,
+        estimated_dur: float,
+    ) -> StorySpec:
+        """Apply user revision instructions and validate timing."""
+        system_prompt = (
+            "You are an expert technology video scriptwriter. "
+            "You are revising an existing narration based on user feedback. "
+            "Keep the parts the user liked; change only what they asked for. "
+            "The narration must remain conversational, technically accurate, and never robotic."
+        )
+
+        current_text = "\n".join(f"- {s.speaker}: {s.text}" for s in current_spec.script)
+        user_prompt = (
+            f"CURRENT NARRATION:\n{current_text}\n\n"
+            f"CURRENT WORD COUNT: {actual_words}\n"
+            f"ESTIMATED DURATION: {estimated_dur:.1f}s\n"
+            f"TARGET DURATION: {target_duration:.1f}s\n"
+            f"TARGET RANGE: {target_words - tolerance_words}–{target_words + tolerance_words} words\n\n"
+            f"USER REVISION:\n\"{revision_instructions}\"\n\n"
+            f"TASK: Incorporate the user's feedback while keeping the narration within the target word range."
+        )
+
+        last_spec = current_spec
+        for attempt in range(1, self.cfg.max_timing_revisions + 2):
+            raw = await self.llm.generate_structured(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                response_model=_LLMStorySpec,
+            )
+            spec = self._llm_to_storyspec(raw)
+            words = count_script_words(spec.script)
+            dur = estimate_duration_seconds(words, self.cfg.target_wpm)
+            status = self._timing_status(words, target_words, tolerance_words)
+
+            logger.info(
+                f"[Editorial V2] Revision attempt {attempt} | Words: {words} | Status: {status}"
+            )
+
+            last_spec = spec
+            if status == "PASS":
+                break
+
+            if attempt > self.cfg.max_timing_revisions:
+                logger.warning(
+                    f"[Editorial V2] Revision timing failed after {self.cfg.max_timing_revisions} attempts."
+                )
+                break
+
+            direction = "shorter" if status == "TOO_LONG" else "longer"
+            user_prompt = (
+                f"CURRENT NARRATION:\n"
+                + "\n".join(f"- {s.speaker}: {s.text}" for s in spec.script)
+                + f"\n\nCURRENT WORD COUNT: {words}\n"
+                f"ESTIMATED DURATION: {dur:.1f}s\n"
+                f"TARGET DURATION: {target_duration:.1f}s\n"
+                f"PROBLEM: Narration is too {direction} by about {abs(words - target_words)} words.\n"
+                f"USER REVISION: \"{revision_instructions}\"\n\n"
+                f"TASK: Rewrite to incorporate the user's feedback AND bring word count to "
+                f"{target_words - tolerance_words}–{target_words + tolerance_words} words."
+            )
+
+        return last_spec
+
+    async def _validate_and_fix_ending(
+        self,
+        spec: StorySpec,
+        target_duration: float,
+        target_words: int,
+        tolerance_words: int,
+    ) -> StorySpec:
+        """
+        Check that the final sentence ends naturally.
+        If it's abrupt or incomplete, request a targeted ending fix from the LLM.
+        """
+        if not spec.script:
+            return spec
+
+        last_text = spec.script[-1].text.strip()
+
+        # Basic ending quality checks
+        ends_with_punctuation = last_text[-1] in ".!?" if last_text else False
+        is_very_short = len(last_text.split()) < 5
+        has_abrupt_phrases = any(
+            p in last_text.lower()
+            for p in ["and that's it", "the future", "change everything", "that's all"]
+        )
+
+        ending_is_ok = ends_with_punctuation and not is_very_short and not has_abrupt_phrases
+
+        if ending_is_ok:
+            return spec
+
+        logger.info("[Editorial V2] Ending quality check failed, requesting fix")
+
+        current_words = count_script_words(spec.script)
+        system_prompt = (
+            "You are a video script editor. "
+            "Fix only the final sentence of the narration so it ends naturally and completely. "
+            "Do not add new information. Do not change earlier segments."
+        )
+        full_script = "\n".join(f"- {s.speaker}: {s.text}" for s in spec.script)
+        user_prompt = (
+            f"CURRENT SCRIPT:\n{full_script}\n\n"
+            f"PROBLEM: The final sentence is poor:\n\"{last_text}\"\n\n"
+            f"TASK: Rewrite the full script, improving only the final sentence so it concludes naturally. "
+            f"Keep total words near {current_words} (acceptable range: "
+            f"{target_words - tolerance_words}–{target_words + tolerance_words})."
+        )
+
+        try:
+            raw = await self.llm.generate_structured(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                response_model=_LLMStorySpec,
+            )
+            fixed_spec = self._llm_to_storyspec(raw)
+            logger.info("[Editorial V2] Ending fixed successfully")
+            return fixed_spec
+        except Exception as e:
+            logger.warning(f"[Editorial V2] Ending fix failed, keeping original: {e}")
+            return spec
+
+    # =========================================================================
+    # Prompt Construction
+    # =========================================================================
+
+    def _build_system_prompt(self) -> str:
+        return (
+            "ROLE\n"
+            "You are an expert technology storyteller and short-form video scriptwriter.\n\n"
+            "OBJECTIVE\n"
+            "Turn the supplied source material and the user's editorial perspective into a "
+            "natural spoken narration for a short-form video.\n\n"
+            "PRIMARY RULE\n"
+            "Tell the truth about what is actually shown. Never invent facts.\n\n"
+            "ATTRIBUTION RULES\n"
+            "- Carefully distinguish the post uploader from the actual developer/researcher.\n"
+            "- The post uploader may simply be a media curator sharing someone else's work.\n"
+            "- Only attribute development to a person/org if the caption explicitly states it.\n"
+            "- If an organization name is in a foreign language AND has a well-known official "
+            "English name, use the English name. Do NOT invent translations for names that "
+            "have no recognized English equivalent. Do NOT translate person names.\n"
+            "- If you cannot find reliable attribution, set original_creator to null and "
+            "confidence to 'LOW'.\n"
+            "- The attribution sentence should feel like part of the story, not a disclaimer.\n\n"
+            "STYLE\n"
+            "- Conversational, technical but accessible, human, concise.\n"
+            "- No corporate buzzwords, no fake excitement, no generic AI hype.\n"
+            "- Avoid: 'revolutionary', 'game-changing', 'incredible breakthrough', "
+            "'the future is here'.\n"
+            "- Prefer concrete explanations over vague superlatives.\n\n"
+            "STRUCTURE\n"
+            "- Use a natural editorial structure; vary it per video.\n"
+            "- Do NOT always open with the attribution.\n"
+            "- Common patterns: Hook → What → Who → How → Why | Who → Observation → How → Takeaway.\n\n"
+            "ENDING\n"
+            "- End with a complete, natural sentence.\n"
+            "- No abrupt stops, no 'and that's it', no repeated idea from prior sentence.\n"
+            "- Good endings: practical takeaway, return to hook, consequence, simple conclusion.\n\n"
+            "TIMING\n"
+            "- The target word count is supplied in the user prompt. Write to fill it naturally.\n"
+            "- Do NOT mention the word count or timing in the narration.\n\n"
+            "USER INSIGHT\n"
+            "- The user's perspective is an editorial lens, not the entire script topic.\n"
+            "- Incorporate it where relevant; do not force every sentence to address it.\n"
+            "- Never introduce unsupported claims to match the user's insight."
+        )
+
+    def _build_user_prompt(
+        self,
+        platform: str,
+        author: str,
+        caption: str,
+        user_insight: Optional[str],
+        video_duration: float,
+        target_duration: float,
+        target_words: int,
+    ) -> str:
+        lines = []
+
+        if user_insight:
+            lines.append("=== USER'S EDITORIAL PERSPECTIVE ===")
+            lines.append(f'"{user_insight}"')
+            lines.append("Use this as your editorial lens throughout the script.\n")
+
+        lines += [
+            f"SOURCE PLATFORM: {platform}",
+            f"POST UPLOADER: {author}",
+            f"ORIGINAL CAPTION:\n{caption}\n",
+            f"VIDEO DURATION: {video_duration:.1f} seconds",
+            f"TARGET NARRATION: approximately {target_duration:.1f} seconds",
+            f"TARGET WORD COUNT: approximately {target_words} words "
+            f"(write naturally to fill this — do not count aloud)",
+            f"TARGET WPM: {self.cfg.target_wpm}",
+        ]
+
+        return "\n".join(lines)
+
+    def _build_timing_correction_prompt(
+        self,
+        current_script: list[ScriptSegment],
+        actual_words: int,
+        estimated_dur: float,
+        target_words: int,
+        target_duration: float,
+        tolerance_words: int,
+        direction: str,
+        delta: int,
+        user_insight: Optional[str],
+        original_user_prompt: str,
+    ) -> str:
+        current_text = "\n".join(f"- {s.speaker}: {s.text}" for s in current_script)
+        lines = [
+            "TIMING CORRECTION REQUIRED\n",
+            f"CURRENT SCRIPT:\n{current_text}\n",
+            f"CURRENT WORD COUNT: {actual_words}",
+            f"ESTIMATED DURATION: {estimated_dur:.1f}s",
+            f"TARGET DURATION: {target_duration:.1f}s",
+            f"TARGET RANGE: {target_words - tolerance_words}–{target_words + tolerance_words} words\n",
+            f"PROBLEM: Script is too {direction} by approximately {delta} words.",
+            f"TASK: Rewrite the script to bring it into the target word range "
+            f"while preserving the story quality, attribution accuracy, and editorial angle.",
+        ]
+        if user_insight:
+            lines.append(f'\nUSER\'S EDITORIAL PERSPECTIVE (still apply): "{user_insight}"')
+        return "\n".join(lines)
+
+    # =========================================================================
+    # Database Operations
+    # =========================================================================
+
+    async def _fetch_metadata(self, job_id: str) -> tuple[str, str, str]:
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             cursor = await db.execute(
                 "SELECT source_platform, source_author, source_caption FROM content_jobs WHERE id = ?",
-                (job_id,)
+                (job_id,),
             )
-            job_row = await cursor.fetchone()
-            
-            if not job_row:
+            row = await cursor.fetchone()
+            if not row:
                 raise ValueError(f"Job {job_id} not found in database.")
-                
-            platform = job_row["source_platform"]
-            author = job_row["source_author"] or "Unknown"
-            caption = job_row["source_caption"] or ""
-
-        # 2. Construct the Prompt
-        system_prompt = (
-            "You are an expert tech content creator and scriptwriter for short-form video "
-            "(TikTok, Instagram Reels, YouTube Shorts). Your goal is to take raw, messy input "
-            "from social media posts and turn them into highly engaging and educational "
-            "video scripts. Use a natural, conversational, and highly human tone. Do not sound like a robot. "
-            "CRITICAL INSTRUCTION 1: Explain the practical mechanics of how the technology works in plain, casual language (e.g., 'it creates a hollow tube to reach tight locations'). "
-            "Do NOT use generic hype words or theoretical fluff. "
-            "CRITICAL INSTRUCTION 2: You MUST start by crediting the TRUE original creator, company, or university. "
-            "Extract the exact name directly from the 'Original Caption'. If the institution's name is in a foreign language, you MUST translate it into its English equivalent (e.g., 'Italian Institute of Technology') to avoid voice pronunciation issues. You are strictly forbidden from hallucinating names not found in the caption. "
-            "WARNING: The 'Author' field is often just a media curation channel. Credit the TRUE inventors found in the text of the caption. "
-            "CRITICAL INSTRUCTION 3: Do NOT thank the researchers at the end of the video. Instead, casually end the script by stating how this technology will practically help solve a problem (e.g., 'This will help to [application]...')."
-        )
-        
-        user_prompt = ""
-        if user_insight:
-            user_prompt += (
-                f"*** CRITICAL USER DIRECTIVE ***\n"
-                f"The user has provided the following specific instruction for this video:\n"
-                f"\"{user_insight}\"\n"
-                f"You MUST base your entire script around this directive. Do not ignore it.\n"
-                f"***********************************\n\n"
+            return (
+                row["source_platform"] or "unknown",
+                row["source_author"] or "Unknown",
+                row["source_caption"] or "",
             )
 
-        user_prompt += (
-            f"Please write a short-form video script based on the following source material:\n\n"
-            f"Platform: {platform}\n"
-            f"Author: {author}\n"
-            f"Original Caption/Text:\n{caption}\n\n"
-            f"CRITICAL REQUIREMENT: Write a script that is EXACTLY between 65 and 85 words long. Count your words carefully. Do not write a script shorter than 60 words! This exact length is required to fill 25 seconds of video."
-        )
-        
-        # 3. Call the LLM (This automatically ensures the output matches StorySpec)
-        story_spec = await self.llm.generate_structured(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            response_model=StorySpec
-        )
-        
-        # 4. Save the new StorySpec to the Database (Version 1)
-        await self._save_story_spec(job_id, version=1, spec=story_spec)
-        
-        return story_spec
-
-    async def revise_draft(self, job_id: str, revision_instructions: str) -> StorySpec:
+    async def _resolve_video_duration(
+        self, job_id: str, video_path: Optional[str]
+    ) -> float:
         """
-        Reads the latest StorySpec from the database, asks the LLM to revise it based on
-        the user's instructions, and saves the new version.
+        Determine video duration:
+          1. Use the provided video_path if available.
+          2. Fall back to the stored value in content_jobs.
+          3. If neither is available, raise a clear error.
         """
-        logger.info(f"EditorialAgent starting revision for Job {job_id}")
-        
-        # 1. Fetch the latest StorySpec
-        latest_spec, latest_version = await self._get_story_spec(job_id)
-        if not latest_spec:
-            raise ValueError(f"No existing StorySpec found for Job {job_id} to revise.")
-            
-        # 2. Construct the Prompt
-        system_prompt = (
-            "You are an expert tech content creator and scriptwriter for short-form video. "
-            "Your goal is to revise an existing video script based on explicit user feedback. "
-            "Keep the parts of the script that the user liked, and only change what they asked for. "
-            "Ensure the final output is still highly engaging, concise, and educational."
-        )
-        
-        user_prompt = (
-            f"Here is the CURRENT script draft:\n"
-            f"Topic: {latest_spec.topic}\n"
-            f"Angle: {latest_spec.editorial_angle}\n"
-            f"Hook: {latest_spec.hook}\n"
-            f"Script:\n"
-        )
-        for seg in latest_spec.script:
-            user_prompt += f"- {seg.speaker}: {seg.text}\n"
-            
-        user_prompt += (
-            f"\n\nHere are the user's REVISION INSTRUCTIONS:\n"
-            f"\"{revision_instructions}\"\n\n"
-            f"Please rewrite the script incorporating these changes."
-        )
-        
-        # 3. Call the LLM
-        new_spec = await self.llm.generate_structured(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            response_model=StorySpec
-        )
-        
-        # 4. Save the new version
-        new_version = latest_version + 1
-        await self._save_story_spec(job_id, version=new_version, spec=new_spec)
-        
-        return new_spec
+        if video_path:
+            try:
+                duration = await get_video_duration(video_path)
+                logger.info(f"[Editorial V2] Duration from video file: {duration:.2f}s")
+                return duration
+            except ValueError as e:
+                logger.warning(f"[Editorial V2] Could not read duration from file: {e}")
 
-    async def _get_story_spec(self, job_id: str) -> tuple[StorySpec | None, int]:
-        """Fetch the latest StorySpec for a job from the database."""
+        # Try DB
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             cursor = await db.execute(
-                """
-                SELECT version, topic, novelty, editorial_angle, audience, hook, script, visual_beats 
-                FROM story_specs 
-                WHERE job_id = ? 
-                ORDER BY version DESC LIMIT 1
-                """,
-                (job_id,)
+                "SELECT video_duration_seconds FROM content_jobs WHERE id = ?", (job_id,)
             )
             row = await cursor.fetchone()
-            
-            if not row:
-                return None, 0
-                
-            # Parse JSON fields
-            script_data = json.loads(row["script"])
-            visual_beats_data = json.loads(row["visual_beats"])
-            
-            spec = StorySpec(
-                topic=row["topic"],
-                novelty=row["novelty"],
-                editorial_angle=row["editorial_angle"],
-                audience=row["audience"],
-                hook=row["hook"],
-                script=[ScriptSegment(**s) for s in script_data],
-                visual_beats=[VisualBeat(**v) for v in visual_beats_data]
-            )
-            
-            return spec, row["version"]
+            if row and row["video_duration_seconds"]:
+                logger.info(
+                    f"[Editorial V2] Duration from DB: {row['video_duration_seconds']:.2f}s"
+                )
+                return float(row["video_duration_seconds"])
 
-    async def _save_story_spec(self, job_id: str, version: int, spec: StorySpec) -> None:
-        """Save the generated StorySpec to the SQLite database."""
+        raise ValueError(
+            "Video duration is unavailable. The source video must be downloaded before "
+            "the editorial agent can generate a narration. "
+            "Please ensure the media pipeline downloads the video first."
+        )
+
+    async def _save_video_duration(self, job_id: str, duration: float) -> None:
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "UPDATE content_jobs SET video_duration_seconds = ?, updated_at = ? WHERE id = ?",
+                (duration, datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), job_id),
+            )
+            await db.commit()
+
+    async def _save_story_spec(
+        self,
+        job_id: str,
+        version: int,
+        spec: StorySpec,
+        source_duration: Optional[float],
+        target_output_duration: Optional[float],
+        loop_count: int,
+    ) -> None:
+        narration_json = spec.narration.model_dump_json() if spec.narration else None
+        attribution_json = spec.attribution.model_dump_json() if spec.attribution else None
+
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
                 """
-                INSERT INTO story_specs (
-                    job_id, version, topic, novelty, editorial_angle, 
-                    audience, hook, script, visual_beats
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO story_specs (
+                    job_id, version, topic, novelty, editorial_angle,
+                    audience, hook, script, visual_beats,
+                    attribution, narration_spec,
+                    source_duration, target_output_duration, loop_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -217,15 +802,139 @@ class EditorialAgent:
                     spec.audience,
                     spec.hook,
                     json.dumps([s.model_dump() for s in spec.script]),
-                    json.dumps([v.model_dump() for v in spec.visual_beats])
-                )
+                    json.dumps([v.model_dump() for v in spec.visual_beats]),
+                    attribution_json,
+                    narration_json,
+                    source_duration,
+                    target_output_duration,
+                    loop_count,
+                ),
             )
-            
-            # Also update the job to point to this new spec version
             await db.execute(
                 "UPDATE content_jobs SET story_spec_version = ?, updated_at = ? WHERE id = ?",
-                (version, datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'), job_id)
+                (version, datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), job_id),
             )
             await db.commit()
-            
-        logger.info(f"Saved StorySpec v{version} for Job {job_id}")
+        logger.info(f"[Editorial V2] Saved StorySpec v{version} for Job {job_id}")
+
+    async def _get_story_spec(self, job_id: str) -> tuple[Optional[StorySpec], int]:
+        """
+        Backward-compatible loader. Returns (spec, version).
+        Old records missing V2 fields will use safe defaults.
+        """
+        spec, version, *_ = await self._get_story_spec_full(job_id)
+        return spec, version
+
+    async def _get_story_spec_full(
+        self, job_id: str
+    ) -> tuple[Optional[StorySpec], int, Optional[float], Optional[float], Optional[int]]:
+        """Load latest StorySpec plus V2 duration/loop fields."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                """
+                SELECT version, topic, novelty, editorial_angle, audience, hook, script,
+                       visual_beats, attribution, narration_spec,
+                       source_duration, target_output_duration, loop_count
+                FROM story_specs
+                WHERE job_id = ?
+                ORDER BY version DESC LIMIT 1
+                """,
+                (job_id,),
+            )
+            row = await cursor.fetchone()
+
+        if not row:
+            return None, 0, None, None, None
+
+        # Parse script — handle both old (str timing) and new (float timing) formats
+        script_data = json.loads(row["script"])
+        script = []
+        for s in script_data:
+            # Old format has no start_time/end_time → default to 0
+            script.append(ScriptSegment(
+                start_time=s.get("start_time", 0.0),
+                end_time=s.get("end_time", 0.0),
+                speaker=s.get("speaker", "NARRATOR"),
+                text=s.get("text", ""),
+            ))
+
+        # Parse visual beats — backward compat with old string timestamp
+        visual_beats_data = json.loads(row["visual_beats"])
+        visual_beats = []
+        for v in visual_beats_data:
+            visual_beats.append(VisualBeat(
+                start_time=v.get("start_time", 0.0),
+                end_time=v.get("end_time", 0.0),
+                description=v.get("description", v.get("timestamp_estimate", "")),
+            ))
+
+        # Parse attribution (may be absent in old records)
+        attribution = None
+        if row["attribution"]:
+            try:
+                attribution = AttributionSpec(**json.loads(row["attribution"]))
+            except Exception:
+                pass
+        if attribution is None:
+            attribution = AttributionSpec(
+                attribution_type="unknown",
+                confidence="LOW",
+                evidence="Legacy record — attribution not available",
+            )
+
+        # Parse narration spec (may be absent in old records)
+        narration = None
+        if row["narration_spec"]:
+            try:
+                narration = NarrationSpec(**json.loads(row["narration_spec"]))
+            except Exception:
+                pass
+
+        spec = StorySpec(
+            topic=row["topic"],
+            novelty=row["novelty"],
+            editorial_angle=row["editorial_angle"],
+            audience=row["audience"],
+            hook=row["hook"],
+            ending_type="simple_conclusion",
+            attribution=attribution,
+            script=script,
+            visual_beats=visual_beats,
+            narration=narration,
+        )
+
+        return (
+            spec,
+            row["version"],
+            row["source_duration"],
+            row["target_output_duration"],
+            row["loop_count"],
+        )
+
+    # =========================================================================
+    # Helpers
+    # =========================================================================
+
+    @staticmethod
+    def _timing_status(actual_words: int, target_words: int, tolerance: int) -> str:
+        if actual_words < target_words - tolerance:
+            return "TOO_SHORT"
+        if actual_words > target_words + tolerance:
+            return "TOO_LONG"
+        return "PASS"
+
+    @staticmethod
+    def _llm_to_storyspec(raw: _LLMStorySpec) -> StorySpec:
+        """Convert the restricted LLM output schema to a full StorySpec."""
+        return StorySpec(
+            topic=raw.topic,
+            novelty=raw.novelty,
+            editorial_angle=raw.editorial_angle,
+            audience=raw.audience,
+            hook=raw.hook,
+            ending_type=raw.ending_type,
+            attribution=raw.attribution,
+            script=raw.script,
+            visual_beats=raw.visual_beats,
+        )

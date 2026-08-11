@@ -32,6 +32,8 @@ class RenderPlan(BaseModel):
     total_duration_sec: float
     source_media_path: str
     source_media_type: str
+    source_duration_sec: float = 0.0      # Duration of the original clip
+    loop_count: int = 1                   # How many times the clip must loop
 
 
 class ShotPlanner:
@@ -71,9 +73,19 @@ class ShotPlanner:
             logger.error(f"Failed to run ffprobe: {e}")
             return 3.0
             
-    async def build_plan(self, job_id: str, spec: StorySpec, audio_results: list[dict], source_media_path: str, media_type: str) -> RenderPlan:
+    async def build_plan(
+        self,
+        job_id: str,
+        spec: StorySpec,
+        audio_results: list[dict],
+        source_media_path: str,
+        media_type: str,
+        source_duration_sec: float = 0.0,
+        loop_count: int = 1,
+    ) -> RenderPlan:
         """
         Calculates the start and end time of every script segment.
+        Uses actual audio durations from TTS (actual_duration_seconds) if available.
         """
         logger.info(f"ShotPlanner building RenderPlan for Job {job_id}")
         
@@ -81,16 +93,18 @@ class ShotPlanner:
         current_time = 0.0
         
         for audio_data in audio_results:
-            # Get the exact duration of this MP3
-            duration = await self.get_audio_duration(audio_data["audio_path"])
+            # Prefer measured duration; fall back to ffprobe measurement
+            if audio_data.get("actual_duration_seconds", 0) > 0:
+                duration = audio_data["actual_duration_seconds"]
+            else:
+                duration = await self.get_audio_duration(audio_data["audio_path"])
             
-            # Split text into chunks of max 4 words, with a newline after 2 words
+            # Split text into 4-word caption chunks for readability
             words = audio_data["text"].split()
             chunks = []
             for i in range(0, len(words), 4):
                 chunk_words = words[i:i+4]
                 if len(chunk_words) > 2:
-                    # Put a newline in the middle
                     chunk_text = " ".join(chunk_words[:2]) + "\n" + " ".join(chunk_words[2:])
                 else:
                     chunk_text = " ".join(chunk_words)
@@ -118,8 +132,13 @@ class ShotPlanner:
             cues=cues,
             total_duration_sec=current_time,
             source_media_path=source_media_path,
-            source_media_type=media_type
+            source_media_type=media_type,
+            source_duration_sec=source_duration_sec,
+            loop_count=loop_count,
         )
         
-        logger.info(f"RenderPlan complete. Total duration: {plan.total_duration_sec:.2f}s")
+        logger.info(
+            f"RenderPlan complete. Total duration: {plan.total_duration_sec:.2f}s | "
+            f"Loop count: {plan.loop_count}"
+        )
         return plan

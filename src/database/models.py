@@ -30,6 +30,19 @@ logger = get_logger(__name__)
 
 SCHEMA_VERSION = 1
 
+# V2 migration — adds columns without breaking existing data
+MIGRATION_V2_SQL = """
+-- Add video duration to content_jobs (editorial agent needs this)
+ALTER TABLE content_jobs ADD COLUMN video_duration_seconds REAL;
+
+-- Add V2 editorial fields to story_specs (stored as JSON blobs)
+ALTER TABLE story_specs ADD COLUMN attribution TEXT;     -- JSON: AttributionSpec
+ALTER TABLE story_specs ADD COLUMN narration_spec TEXT;  -- JSON: NarrationSpec
+ALTER TABLE story_specs ADD COLUMN source_duration REAL;
+ALTER TABLE story_specs ADD COLUMN target_output_duration REAL;
+ALTER TABLE story_specs ADD COLUMN loop_count INTEGER DEFAULT 1;
+"""
+
 SCHEMA_SQL = """
 -- ============================================================================
 -- ContentJob: Core job entity tracking the full lifecycle
@@ -361,6 +374,46 @@ def init_database(db_path: str | Path) -> None:
             "Database initialized successfully",
             extra={"tables_created": 8, "schema_version": SCHEMA_VERSION},
         )
+    finally:
+        conn.close()
+
+
+def run_v2_migration(db_path: str | Path) -> None:
+    """
+    Apply the V2 schema migration to an existing database.
+
+    Uses individual ALTER TABLE statements wrapped in try/except so that
+    columns which already exist are silently skipped. This makes the migration
+    fully idempotent and safe to run on existing production data.
+    """
+    db_path = Path(db_path)
+    if not db_path.exists():
+        logger.warning(f"DB not found at {db_path}, skipping V2 migration")
+        return
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        # Each ALTER TABLE is run individually so one failure doesn't abort the rest
+        statements = [
+            "ALTER TABLE content_jobs ADD COLUMN video_duration_seconds REAL",
+            "ALTER TABLE story_specs ADD COLUMN attribution TEXT",
+            "ALTER TABLE story_specs ADD COLUMN narration_spec TEXT",
+            "ALTER TABLE story_specs ADD COLUMN source_duration REAL",
+            "ALTER TABLE story_specs ADD COLUMN target_output_duration REAL",
+            "ALTER TABLE story_specs ADD COLUMN loop_count INTEGER DEFAULT 1",
+        ]
+        for stmt in statements:
+            try:
+                conn.execute(stmt)
+                logger.info(f"Migration applied: {stmt[:60]}...")
+            except sqlite3.OperationalError as e:
+                if "duplicate column name" in str(e).lower():
+                    pass  # Column already exists — idempotent skip
+                else:
+                    raise
+        conn.commit()
+        logger.info("V2 migration complete")
     finally:
         conn.close()
 

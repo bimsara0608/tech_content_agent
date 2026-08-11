@@ -288,28 +288,69 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     else:
         await update.message.reply_text("Nothing to cancel right now!")
 
-async def process_editorial_draft(update: Update, context: ContextTypes.DEFAULT_TYPE, job_id: str, user_insight: str = None) -> None:
+async def process_editorial_draft(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    job_id: str,
+    user_insight: str = None,
+) -> None:
     """Helper function to trigger the Editorial Agent and send the draft to the user."""
     from src.agents.editorial import EditorialAgent
     from src.state.machine import JobState
     from src.telegram_bot.job_manager import JobManager
+    from src.media.assets import AssetManager
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     
     settings = context.bot_data.get("settings")
     job_manager = JobManager(settings)
     editorial = EditorialAgent(settings)
     
-    status_msg = await update.message.reply_text("🤖 **Editorial Agent is analyzing the source and writing a script...**", parse_mode="Markdown")
+    status_msg = await update.message.reply_text(
+        "⬇️ **Downloading source video to measure duration...**", parse_mode="Markdown"
+    )
     
     try:
-        # Call the LLM to generate the script
-        spec = await editorial.generate_draft(job_id, user_insight=user_insight)
+        # Step A: Download video FIRST so we know its actual duration
+        asset_manager = AssetManager(settings, context)
+        source_media_path, media_type = await asset_manager.fetch_source_media(job_id)
+        
+        # Cache the path in user_data so process_media_pipeline can reuse it (avoid re-download)
+        context.user_data[f"source_media_{job_id}"] = (source_media_path, media_type)
+        
+        await status_msg.edit_text(
+            "🤖 **Editorial Agent is analyzing the source and writing a script...**",
+            parse_mode="Markdown",
+        )
+        
+        # Step B: Generate draft (duration-aware)
+        spec = await editorial.generate_draft(
+            job_id, user_insight=user_insight, video_path=source_media_path
+        )
         
         # Transition state
         await job_manager.update_job_state(job_id, JobState.WAITING_CONTENT_APPROVAL)
         
-        # Format the script nicely for Telegram
-        draft_text = f"📝 **DRAFT READY (Job: `{job_id[-8:]}`)**\n\n"
+        # Format draft for Telegram, including timing info
+        narration = spec.narration
+        timing_line = ""
+        if narration:
+            status_emoji = "✅" if narration.timing_status == "PASS" else "⚠️"
+            timing_line = (
+                f"\n{status_emoji} **Timing:** {narration.word_count} words "
+                f"≈ {narration.estimated_duration_seconds:.1f}s "
+                f"(target: {narration.target_duration_seconds:.1f}s)"
+            )
+        
+        attr = spec.attribution
+        credit_line = ""
+        if attr and attr.original_organization:
+            credit_line = f"\n🏛️ **Credit:** {attr.original_organization} ({attr.confidence})"
+        elif attr and attr.original_creator:
+            credit_line = f"\n👤 **Credit:** {attr.original_creator} ({attr.confidence})"
+        elif attr and attr.post_uploader:
+            credit_line = f"\n📡 **Credit:** {attr.post_uploader} (curator)"
+
+        draft_text = f"📝 **DRAFT READY (Job: `{job_id[-8:]}`)**{timing_line}{credit_line}\n\n"
         draft_text += f"**Topic:** {spec.topic}\n"
         draft_text += f"**Angle:** {spec.editorial_angle}\n"
         draft_text += f"**Hook:** {spec.hook}\n\n"
@@ -319,7 +360,6 @@ async def process_editorial_draft(update: Update, context: ContextTypes.DEFAULT_
             
         draft_text += "\n**Do you approve this draft?** (Or type your revisions below)"
         
-        # Add inline buttons (We will implement the handlers for these next)
         keyboard = [
             [
                 InlineKeyboardButton("✅ Approve", callback_data=f"approve_{job_id}"),
@@ -329,8 +369,6 @@ async def process_editorial_draft(update: Update, context: ContextTypes.DEFAULT_
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         await status_msg.edit_text(draft_text, parse_mode="Markdown", reply_markup=reply_markup)
-        
-        # Remember that this job is waiting for revision text
         context.user_data["waiting_for_revision"] = job_id
         
     except Exception as e:
@@ -338,7 +376,12 @@ async def process_editorial_draft(update: Update, context: ContextTypes.DEFAULT_
         await job_manager.update_job_state(job_id, JobState.FAILED_RETRYABLE, error_msg=str(e))
         await status_msg.edit_text(f"❌ **Editorial Agent Failed**\n\nError: {str(e)}", parse_mode="Markdown")
 
-async def process_editorial_revision(update: Update, context: ContextTypes.DEFAULT_TYPE, job_id: str, instructions: str) -> None:
+async def process_editorial_revision(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    job_id: str,
+    instructions: str,
+) -> None:
     """Helper function to trigger a script revision."""
     from src.agents.editorial import EditorialAgent
     from src.state.machine import JobState
@@ -349,20 +392,25 @@ async def process_editorial_revision(update: Update, context: ContextTypes.DEFAU
     job_manager = JobManager(settings)
     editorial = EditorialAgent(settings)
     
-    status_msg = await update.message.reply_text("🤖 **Editorial Agent is rewriting the script...**", parse_mode="Markdown")
+    status_msg = await update.message.reply_text(
+        "🤖 **Editorial Agent is rewriting the script...**", parse_mode="Markdown"
+    )
     
     try:
-        # Transition state
         await job_manager.update_job_state(job_id, JobState.CONTENT_REVISION)
-        
-        # Call the LLM to revise the script
         spec = await editorial.revise_draft(job_id, instructions)
-        
-        # Transition back to waiting
         await job_manager.update_job_state(job_id, JobState.WAITING_CONTENT_APPROVAL)
         
-        # Format the script nicely for Telegram
-        draft_text = f"📝 **REVISED DRAFT (Job: `{job_id[-8:]}`)**\n\n"
+        narration = spec.narration
+        timing_line = ""
+        if narration:
+            status_emoji = "✅" if narration.timing_status == "PASS" else "⚠️"
+            timing_line = (
+                f"\n{status_emoji} **Timing:** {narration.word_count} words "
+                f"≈ {narration.estimated_duration_seconds:.1f}s"
+            )
+        
+        draft_text = f"📝 **REVISED DRAFT (Job: `{job_id[-8:]}`)**{timing_line}\n\n"
         draft_text += f"**Topic:** {spec.topic}\n"
         draft_text += f"**Angle:** {spec.editorial_angle}\n"
         draft_text += f"**Hook:** {spec.hook}\n\n"
@@ -372,7 +420,6 @@ async def process_editorial_revision(update: Update, context: ContextTypes.DEFAU
             
         draft_text += "\n**Do you approve this draft?** (Or type your revisions below)"
         
-        # Add inline buttons
         keyboard = [
             [
                 InlineKeyboardButton("✅ Approve", callback_data=f"approve_{job_id}"),
@@ -382,20 +429,22 @@ async def process_editorial_revision(update: Update, context: ContextTypes.DEFAU
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         await status_msg.edit_text(draft_text, parse_mode="Markdown", reply_markup=reply_markup)
-        
-        # Remember that this job is waiting for revision text
         context.user_data["waiting_for_revision"] = job_id
         
     except Exception as e:
         logger.exception(f"Editorial Agent revision failed for Job {job_id}")
         await job_manager.update_job_state(job_id, JobState.FAILED_RETRYABLE, error_msg=str(e))
-        await status_msg.edit_text(f"❌ **Editorial Agent Revision Failed**\n\nError: {str(e)}", parse_mode="Markdown")
+        await status_msg.edit_text(
+            f"❌ **Editorial Agent Revision Failed**\n\nError: {str(e)}", parse_mode="Markdown"
+        )
 
-async def process_media_pipeline(chat_id: int, context: ContextTypes.DEFAULT_TYPE, job_id: str) -> None:
+async def process_media_pipeline(
+    chat_id: int, context: ContextTypes.DEFAULT_TYPE, job_id: str
+) -> None:
     """Orchestrates the entire Stage 4 Video Rendering Pipeline."""
     from src.state.machine import JobState
     from src.telegram_bot.job_manager import JobManager
-    from src.agents.editorial import EditorialAgent
+    from src.agents.editorial import EditorialAgent, calculate_loop_count
     from src.media.assets import AssetManager
     from src.media.tts import VoiceEngine
     from src.media.planner import ShotPlanner
@@ -406,42 +455,75 @@ async def process_media_pipeline(chat_id: int, context: ContextTypes.DEFAULT_TYP
     
     status_msg = await context.bot.send_message(
         chat_id=chat_id, 
-        text="🎬 **Starting Media Pipeline...**\n\n⬇️ Downloading Assets...", 
+        text="🎬 **Starting Media Pipeline...**\n\n⬇️ Fetching Assets...", 
         parse_mode="Markdown"
     )
     
     try:
         await job_manager.update_job_state(job_id, JobState.MEDIA_PLANNING)
         
-        # 1. Fetch Source Media
-        asset_manager = AssetManager(settings, context)
-        source_media_path, media_type = await asset_manager.fetch_source_media(job_id)
+        # 1. Reuse the pre-downloaded media if available (editorial already fetched it)
+        cached = context.user_data.get(f"source_media_{job_id}")
+        if cached:
+            source_media_path, media_type = cached
+            logger.info(f"Reusing cached source media: {source_media_path}")
+        else:
+            asset_manager = AssetManager(settings, context)
+            source_media_path, media_type = await asset_manager.fetch_source_media(job_id)
         
-        # 2. Get latest StorySpec
-        await status_msg.edit_text("🎬 **Media Pipeline**\n\n🎙️ Generating AI Voiceover...", parse_mode="Markdown")
+        # 2. Get latest StorySpec (which now includes narration timing + loop_count)
+        await status_msg.edit_text(
+            "🎬 **Media Pipeline**\n\n🎙️ Generating AI Voiceover...", parse_mode="Markdown"
+        )
         editorial = EditorialAgent(settings)
-        spec, _ = await editorial._get_story_spec(job_id)
+        spec, _, source_duration, target_output_duration, loop_count = (
+            await editorial._get_story_spec_full(job_id)
+        )
         if not spec:
             raise ValueError(f"No StorySpec found for Job {job_id}")
+        
+        # Resolve loop_count from DB or recalculate
+        if not loop_count:
+            loop_count = 1
+        if not source_duration:
+            source_duration = 0.0
             
         # 3. Generate TTS Audio
         voice_engine = VoiceEngine(settings)
         audio_results = await voice_engine.generate_audio(job_id, spec.script)
         
-        # 4. Build Shot Plan
-        await status_msg.edit_text("🎬 **Media Pipeline**\n\n⏱️ Calculating Timestamps...", parse_mode="Markdown")
-        planner = ShotPlanner(settings)
-        plan = await planner.build_plan(job_id, spec, audio_results, source_media_path, media_type)
+        # 4. Log actual TTS duration vs target
+        actual_tts_duration = sum(r.get("actual_duration_seconds", 0) for r in audio_results)
+        if target_output_duration:
+            logger.info(
+                f"TTS duration: {actual_tts_duration:.2f}s | Target: {target_output_duration:.2f}s"
+            )
         
-        # 5. Render Video with FFmpeg
+        # 5. Build Shot Plan
+        await status_msg.edit_text(
+            "🎬 **Media Pipeline**\n\n⏱️ Calculating Timestamps...", parse_mode="Markdown"
+        )
+        planner = ShotPlanner(settings)
+        plan = await planner.build_plan(
+            job_id, spec, audio_results, source_media_path, media_type,
+            source_duration_sec=source_duration,
+            loop_count=loop_count,
+        )
+        
+        # 6. Render Video with FFmpeg
         await job_manager.update_job_state(job_id, JobState.RENDERING)
-        await status_msg.edit_text("🎬 **Media Pipeline**\n\n🔥 Rendering Final Video (this may take a minute)...", parse_mode="Markdown")
+        await status_msg.edit_text(
+            "🎬 **Media Pipeline**\n\n🔥 Rendering Final Video (this may take a minute)...",
+            parse_mode="Markdown",
+        )
         renderer = VideoRenderer(settings)
         final_video_path = await renderer.render(plan)
         
-        # 6. Success! Send the video
+        # 7. Success
         await job_manager.update_job_state(job_id, JobState.VIDEO_READY_FOR_USER)
-        await status_msg.edit_text("✅ **Video Rendered Successfully!** Sending...", parse_mode="Markdown")
+        await status_msg.edit_text(
+            "✅ **Video Rendered Successfully!** Sending...", parse_mode="Markdown"
+        )
         
         with open(final_video_path, 'rb') as video_file:
             await context.bot.send_video(
