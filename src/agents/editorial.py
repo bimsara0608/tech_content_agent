@@ -143,8 +143,8 @@ class AttributionSpec(BaseModel):
     confidence: str = Field(
         description="Attribution confidence: 'HIGH', 'MEDIUM', or 'LOW'"
     )
-    evidence: str = Field(
-        description="Direct quote or paraphrase from caption supporting this attribution"
+    evidence: Optional[str] = Field(
+        None, description="Direct quote or paraphrase from caption supporting this attribution (null if absent)"
     )
 
 
