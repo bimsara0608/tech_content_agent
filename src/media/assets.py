@@ -41,13 +41,14 @@ class AssetManager:
         # 1. Look up the media references from the DB
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
-            cursor = await db.execute("SELECT source_media_refs FROM content_jobs WHERE id = ?", (job_id,))
+            cursor = await db.execute("SELECT source_url, source_media_refs FROM content_jobs WHERE id = ?", (job_id,))
             row = await cursor.fetchone()
             
             if not row or not row["source_media_refs"]:
                 raise ValueError(f"No media references found for Job {job_id}")
                 
             refs = json.loads(row["source_media_refs"])
+            source_url = row["source_url"]
             
         if not refs:
             raise ValueError(f"Media references array is empty for Job {job_id}")
@@ -90,7 +91,30 @@ class AssetManager:
             
         # 3. Download from HTTP if it's a scraped video
         elif media_url.startswith("http"):
-            logger.info(f"Downloading media from {media_url}")
+            if media_type == "video" and source_url and not source_url.startswith("telegram://"):
+                logger.info(f"Downloading video via yt-dlp from original source URL: {source_url}")
+                import asyncio
+                cmd = [
+                    "yt-dlp",
+                    "-f", "b", # best video/audio format
+                    "-o", str(output_path),
+                    "--no-playlist",
+                    source_url
+                ]
+                process = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, stderr = await process.communicate()
+                
+                if process.returncode == 0 and output_path.exists():
+                    logger.info(f"Successfully downloaded source media via yt-dlp to {output_path.name}")
+                    return str(output_path), media_type
+                else:
+                    logger.warning(f"yt-dlp download failed: {stderr.decode().strip()}. Falling back to raw HTTP get.")
+
+            logger.info(f"Downloading media directly via HTTP from {media_url}")
             async with httpx.AsyncClient(timeout=60.0) as client:
                 response = await client.get(media_url, follow_redirects=True)
                 response.raise_for_status()
