@@ -336,7 +336,7 @@ async def process_editorial_draft(
         if narration:
             status_emoji = "✅" if narration.timing_status == "PASS" else "⚠️"
             timing_line = (
-                f"\n{status_emoji} **Timing:** {narration.word_count} words "
+                f"\n{status_emoji} <b>Timing:</b> {narration.word_count} words "
                 f"≈ {narration.estimated_duration_seconds:.1f}s "
                 f"(target: {narration.target_duration_seconds:.1f}s)"
             )
@@ -344,21 +344,21 @@ async def process_editorial_draft(
         attr = spec.attribution
         credit_line = ""
         if attr and attr.original_organization:
-            credit_line = f"\n🏛️ **Credit:** {attr.original_organization} ({attr.confidence})"
+            credit_line = f"\n🏛️ <b>Credit:</b> {html.escape(attr.original_organization)} ({attr.confidence})"
         elif attr and attr.original_creator:
-            credit_line = f"\n👤 **Credit:** {attr.original_creator} ({attr.confidence})"
+            credit_line = f"\n👤 <b>Credit:</b> {html.escape(attr.original_creator)} ({attr.confidence})"
         elif attr and attr.post_uploader:
-            credit_line = f"\n📡 **Credit:** {attr.post_uploader} (curator)"
+            credit_line = f"\n📡 <b>Credit:</b> {html.escape(attr.post_uploader)} (curator)"
 
-        draft_text = f"📝 **DRAFT READY (Job: `{job_id[-8:]}`)**{timing_line}{credit_line}\n\n"
-        draft_text += f"**Topic:** {spec.topic}\n"
-        draft_text += f"**Angle:** {spec.editorial_angle}\n"
-        draft_text += f"**Hook:** {spec.hook}\n\n"
-        draft_text += "**🎬 Script:**\n"
+        draft_text = f"📝 <b>DRAFT READY (Job: <code>{job_id[-8:]}</code>)</b>{timing_line}{credit_line}\n\n"
+        draft_text += f"<b>Topic:</b> {html.escape(spec.topic)}\n"
+        draft_text += f"<b>Angle:</b> {html.escape(spec.editorial_angle)}\n"
+        draft_text += f"<b>Hook:</b> {html.escape(spec.hook)}\n\n"
+        draft_text += "<b>🎬 Script:</b>\n"
         for seg in spec.script:
-            draft_text += f"*{seg.speaker}:* {seg.text}\n"
+            draft_text += f"<i>{html.escape(seg.speaker)}:</i> {html.escape(seg.text)}\n"
             
-        draft_text += "\n**Do you approve this draft?** (Or type your revisions below)"
+        draft_text += "\n<b>Do you approve this draft?</b> (Or type your revisions below)"
         
         keyboard = [
             [
@@ -368,7 +368,7 @@ async def process_editorial_draft(
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
         
-        await status_msg.edit_text(draft_text, parse_mode="Markdown", reply_markup=reply_markup)
+        await status_msg.edit_text(draft_text, parse_mode="HTML", reply_markup=reply_markup)
         context.user_data["waiting_for_revision"] = job_id
         
     except Exception as e:
@@ -406,19 +406,19 @@ async def process_editorial_revision(
         if narration:
             status_emoji = "✅" if narration.timing_status == "PASS" else "⚠️"
             timing_line = (
-                f"\n{status_emoji} **Timing:** {narration.word_count} words "
+                f"\n{status_emoji} <b>Timing:</b> {narration.word_count} words "
                 f"≈ {narration.estimated_duration_seconds:.1f}s"
             )
         
-        draft_text = f"📝 **REVISED DRAFT (Job: `{job_id[-8:]}`)**{timing_line}\n\n"
-        draft_text += f"**Topic:** {spec.topic}\n"
-        draft_text += f"**Angle:** {spec.editorial_angle}\n"
-        draft_text += f"**Hook:** {spec.hook}\n\n"
-        draft_text += "**🎬 Script:**\n"
+        draft_text = f"📝 <b>REVISED DRAFT (Job: <code>{job_id[-8:]}</code>)</b>{timing_line}\n\n"
+        draft_text += f"<b>Topic:</b> {html.escape(spec.topic)}\n"
+        draft_text += f"<b>Angle:</b> {html.escape(spec.editorial_angle)}\n"
+        draft_text += f"<b>Hook:</b> {html.escape(spec.hook)}\n\n"
+        draft_text += "<b>🎬 Script:</b>\n"
         for seg in spec.script:
-            draft_text += f"*{seg.speaker}:* {seg.text}\n"
+            draft_text += f"<i>{html.escape(seg.speaker)}:</i> {html.escape(seg.text)}\n"
             
-        draft_text += "\n**Do you approve this draft?** (Or type your revisions below)"
+        draft_text += "\n<b>Do you approve this draft?</b> (Or type your revisions below)"
         
         keyboard = [
             [
@@ -428,7 +428,7 @@ async def process_editorial_revision(
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
         
-        await status_msg.edit_text(draft_text, parse_mode="Markdown", reply_markup=reply_markup)
+        await status_msg.edit_text(draft_text, parse_mode="HTML", reply_markup=reply_markup)
         context.user_data["waiting_for_revision"] = job_id
         
     except Exception as e:
