@@ -228,6 +228,7 @@ class LLMSettings(BaseModel):
     base_url: str = "https://api.groq.com/openai/v1"
     api_key: str = ""
     model: str = "llama-3.3-70b-versatile"
+    fallback_model: str = "llama3-8b-8192"
 
 
 # =============================================================================

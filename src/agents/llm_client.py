@@ -13,8 +13,10 @@ It enforces structured JSON output using Pydantic schemas.
 from __future__ import annotations
 
 import json
+import re
 from typing import Type, TypeVar, Any
 from pydantic import BaseModel
+import openai
 from openai import AsyncOpenAI
 import traceback
 
@@ -24,6 +26,13 @@ from src.config import Settings
 logger = get_logger(__name__)
 
 T = TypeVar('T', bound=BaseModel)
+
+class RateLimitFallbackError(Exception):
+    """Raised when the LLM hits a rate limit and should fallback to another model."""
+    def __init__(self, wait_seconds: float, fallback_model: str):
+        self.wait_seconds = wait_seconds
+        self.fallback_model = fallback_model
+        super().__init__(f"Rate limit hit. Use fallback model {fallback_model} for {wait_seconds}s.")
 
 
 class LLMClient:
@@ -87,6 +96,18 @@ class LLMClient:
         except json.JSONDecodeError as e:
             logger.error(f"LLM did not return valid JSON. Content received:\n{content}")
             raise ValueError(f"Failed to parse LLM output as JSON: {e}")
+        except openai.RateLimitError as e:
+            msg = str(e)
+            wait_seconds = 60.0  # default 1 min
+            match = re.search(r"try again in (?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?", msg)
+            if match:
+                h = float(match.group(1)) if match.group(1) else 0.0
+                m = float(match.group(2)) if match.group(2) else 0.0
+                s = float(match.group(3)) if match.group(3) else 0.0
+                wait_seconds = (h * 3600) + (m * 60) + s
+            
+            logger.warning(f"Rate limit hit on {self.model}. Parsing wait time: {wait_seconds}s")
+            raise RateLimitFallbackError(wait_seconds, self.settings.llm_api.fallback_model) from e
         except Exception as e:
             logger.error(f"LLM generation failed: {traceback.format_exc()}")
             raise

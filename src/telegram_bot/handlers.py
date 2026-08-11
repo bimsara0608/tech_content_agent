@@ -6,6 +6,7 @@ This module contains the functions that respond to user commands and messages.
 
 from __future__ import annotations
 
+import asyncio
 from telegram import Update
 from telegram.ext import ContextTypes
 
@@ -288,6 +289,21 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     else:
         await update.message.reply_text("Nothing to cancel right now!")
 
+
+async def restore_model_task(settings, original_model: str, delay_sec: float, bot, chat_id: int):
+    """Wait for the rate limit to expire, then restore the original model."""
+    logger.info(f"Scheduled model restore to {original_model} in {delay_sec} seconds")
+    await asyncio.sleep(delay_sec)
+    settings.llm_api.model = original_model
+    try:
+        await bot.send_message(
+            chat_id=chat_id, 
+            text=f"✅ **Rate Limit Cleared**\nSwitched back to primary model: `{original_model}`",
+            parse_mode="Markdown"
+        )
+    except Exception as e:
+        logger.error(f"Failed to send restore notification: {e}")
+
 async def process_editorial_draft(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -323,9 +339,32 @@ async def process_editorial_draft(
         )
         
         # Step B: Generate draft (duration-aware)
-        spec = await editorial.generate_draft(
-            job_id, user_insight=user_insight, video_path=source_media_path
-        )
+        from src.agents.llm_client import RateLimitFallbackError
+        try:
+            spec = await editorial.generate_draft(
+                job_id, user_insight=user_insight, video_path=source_media_path
+            )
+        except RateLimitFallbackError as fallback_err:
+            original_model = settings.llm_api.model
+            settings.llm_api.model = fallback_err.fallback_model
+            
+            await status_msg.edit_text(
+                f"⚠️ **Rate Limit Reached on `{original_model}`**\n\n"
+                f"Falling back to `{fallback_err.fallback_model}` to process your request.\n"
+                f"Will restore primary model in {int(fallback_err.wait_seconds)} seconds.",
+                parse_mode="Markdown"
+            )
+            
+            asyncio.create_task(
+                restore_model_task(
+                    settings, original_model, fallback_err.wait_seconds, context.bot, status_msg.chat_id
+                )
+            )
+            
+            # Retry generation with fallback model
+            spec = await editorial.generate_draft(
+                job_id, user_insight=user_insight, video_path=source_media_path
+            )
         
         # Transition state
         await job_manager.update_job_state(job_id, JobState.WAITING_CONTENT_APPROVAL)
@@ -398,7 +437,29 @@ async def process_editorial_revision(
     
     try:
         await job_manager.update_job_state(job_id, JobState.CONTENT_REVISION)
-        spec = await editorial.revise_draft(job_id, instructions)
+        from src.agents.llm_client import RateLimitFallbackError
+        try:
+            spec = await editorial.revise_draft(job_id, instructions)
+        except RateLimitFallbackError as fallback_err:
+            original_model = settings.llm_api.model
+            settings.llm_api.model = fallback_err.fallback_model
+            
+            await status_msg.edit_text(
+                f"⚠️ **Rate Limit Reached on `{original_model}`**\n\n"
+                f"Falling back to `{fallback_err.fallback_model}` to process your request.\n"
+                f"Will restore primary model in {int(fallback_err.wait_seconds)} seconds.",
+                parse_mode="Markdown"
+            )
+            
+            asyncio.create_task(
+                restore_model_task(
+                    settings, original_model, fallback_err.wait_seconds, context.bot, status_msg.chat_id
+                )
+            )
+            
+            # Retry generation with fallback model
+            spec = await editorial.revise_draft(job_id, instructions)
+
         await job_manager.update_job_state(job_id, JobState.WAITING_CONTENT_APPROVAL)
         
         narration = spec.narration
