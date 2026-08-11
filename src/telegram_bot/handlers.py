@@ -413,7 +413,7 @@ async def process_editorial_draft(
     except Exception as e:
         logger.exception(f"Editorial Agent failed for Job {job_id}")
         await job_manager.update_job_state(job_id, JobState.FAILED_RETRYABLE, error_msg=str(e))
-        await status_msg.edit_text(f"❌ **Editorial Agent Failed**\n\nError: {str(e)}", parse_mode="Markdown")
+        await status_msg.edit_text(f"❌ <b>Editorial Agent Failed</b>\n\nError: {html.escape(str(e))}", parse_mode="HTML")
 
 async def process_editorial_revision(
     update: Update,
@@ -496,7 +496,7 @@ async def process_editorial_revision(
         logger.exception(f"Editorial Agent revision failed for Job {job_id}")
         await job_manager.update_job_state(job_id, JobState.FAILED_RETRYABLE, error_msg=str(e))
         await status_msg.edit_text(
-            f"❌ **Editorial Agent Revision Failed**\n\nError: {str(e)}", parse_mode="Markdown"
+            f"❌ <b>Editorial Agent Revision Failed</b>\n\nError: {html.escape(str(e))}", parse_mode="HTML"
         )
 
 async def process_media_pipeline(
