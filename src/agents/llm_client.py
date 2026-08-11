@@ -80,8 +80,8 @@ class LLMClient:
                 ],
                 # response_format={"type": "json_object"} ensures the LLM tries to output JSON
                 response_format={"type": "json_object"},
-                temperature=0.7,
-                max_tokens=4000
+                temperature=self.settings.llm.temperature,
+                max_tokens=self.settings.llm.max_tokens
             )
             
             content = response.choices[0].message.content.strip()
