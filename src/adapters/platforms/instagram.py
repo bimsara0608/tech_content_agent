@@ -61,6 +61,16 @@ class InstagramAdapter(SourceAdapter):
         author = info.get("uploader") or info.get("channel") or "Instagram User"
         video_url = info.get("url")
         
+        # If url is missing at root (common for DASH streams), pull from requested_formats
+        if not video_url and info.get("requested_formats"):
+            for f in info.get("requested_formats"):
+                if f.get("vcodec") != "none" and f.get("url"):
+                    video_url = f.get("url")
+                    break
+            # Fallback if vcodec check fails but formats exist
+            if not video_url:
+                video_url = info.get("requested_formats")[0].get("url")
+                
         media = []
         if video_url:
             media.append(ExtractedMedia(url=video_url, media_type="video"))
