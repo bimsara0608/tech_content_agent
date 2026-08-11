@@ -35,21 +35,31 @@ class TikTokAdapter(SourceAdapter):
             'no_warnings': True,
             'dump_single_json': True,
             'extract_flat': False,
+            'http_headers': {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.5',
+            }
         }
         
-        try:
-            def _extract():
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    return ydl.extract_info(clean_url, download=False)
-                    
-            info = await asyncio.to_thread(_extract)
-            
-            if not info:
-                raise ValueError("yt-dlp returned no information for this URL.")
+        info = None
+        last_error = None
+        for attempt in range(3):
+            try:
+                def _extract():
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        return ydl.extract_info(clean_url, download=False)
+                        
+                info = await asyncio.to_thread(_extract)
+                if info:
+                    break
+            except Exception as e:
+                last_error = e
+                logger.warning(f"yt-dlp TikTok extraction failed on attempt {attempt + 1}: {e}")
+                await asyncio.sleep(2)
                 
-        except Exception as e:
-            logger.error(f"yt-dlp extraction failed: {e}")
-            raise ValueError(f"Failed to extract video using yt-dlp. Error: {str(e)}")
+        if not info:
+            raise ValueError(f"Failed to extract TikTok video after 3 attempts. Last error: {str(last_error)}")
 
         title = info.get("title") or info.get("description", "")
         if title and len(title) > 100:
