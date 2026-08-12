@@ -135,12 +135,14 @@ class AttributionSpec(BaseModel):
         None, description="University, lab, or company that developed the technology"
     )
     attribution_type: str = Field(
+        default="unknown",
         description=(
             "One of: 'post_uploader', 'original_creator', 'research_organization', "
             "'company', 'institution', 'unknown'"
         )
     )
     confidence: str = Field(
+        default="LOW",
         description="Attribution confidence: 'HIGH', 'MEDIUM', or 'LOW'"
     )
     evidence: Optional[str] = Field(
