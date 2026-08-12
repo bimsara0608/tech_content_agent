@@ -16,6 +16,16 @@ from src.telegram_bot.job_manager import JobManager
 
 logger = get_logger(__name__)
 
+# Map short codes to actual voice names to fit within Telegram's 64-byte callback_data limit
+VOICE_MAP = {
+    "V1": ("en-US-SteffanNeural", "US Male (Steffan)"),
+    "V2": ("en-US-ChristopherNeural", "US Male (Christopher)"),
+    "V3": ("en-US-MichelleNeural", "US Female (Michelle)"),
+    "V4": ("en-GB-RyanNeural", "UK Male (Ryan)"),
+    "V5": ("en-GB-SoniaNeural", "UK Female (Sonia)"),
+    "V6": ("en-AU-WilliamNeural", "AU Male (William)")
+}
+
 
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
@@ -38,7 +48,8 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     
     voice_name = None
     if action.startswith("setvoice-"):
-        voice_name = action.split("-", 1)[1]
+        short_code = action.split("-", 1)[1]
+        voice_name = VOICE_MAP[short_code][0] if short_code in VOICE_MAP else "en-US-SteffanNeural"
         action = "setvoice"
         
     set_correlation_id(f"callback-{job_id[-8:]}")
@@ -102,23 +113,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     elif action == "change-voice":
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup
         
-        # List of premium edge-tts voices
-        voices = [
-            ("en-US-SteffanNeural", "US Male (Steffan)"),
-            ("en-US-ChristopherNeural", "US Male (Christopher)"),
-            ("en-US-MichelleNeural", "US Female (Michelle)"),
-            ("en-GB-RyanNeural", "UK Male (Ryan)"),
-            ("en-GB-SoniaNeural", "UK Female (Sonia)"),
-            ("en-AU-WilliamNeural", "AU Male (William)")
-        ]
-        
         current_voice = context.user_data.get(f"selected_voice_{job_id}", settings.tts.voice)
         
         keyboard = []
-        for v_code, v_name in voices:
-            display_name = f"{v_name} [Current]" if v_code == current_voice else v_name
-            # Format: setvoice-<voice>_<jobid>
-            keyboard.append([InlineKeyboardButton(display_name, callback_data=f"setvoice-{v_code}_{job_id}")])
+        for v_code, (real_name, display_name) in VOICE_MAP.items():
+            name_text = f"{display_name} [Current]" if real_name == current_voice else display_name
+            # Format: setvoice-<shortcode>_<jobid> e.g. setvoice-V1_jobid
+            keyboard.append([InlineKeyboardButton(name_text, callback_data=f"setvoice-{v_code}_{job_id}")])
             
         await query.edit_message_caption(
             caption="🗣️ <b>Select a Voice</b>\n\nChoose a new voice below to immediately regenerate the audio preview:",
