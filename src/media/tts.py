@@ -48,7 +48,7 @@ class VoiceEngine:
         self.output_dir = Path(settings.paths.renders_dir) / "audio"
         self.output_dir.mkdir(parents=True, exist_ok=True)
         
-    async def generate_audio(self, job_id: str, segments: list[ScriptSegment]) -> list[dict]:
+    async def generate_audio(self, job_id: str, segments: list[ScriptSegment], custom_voice: str | None = None) -> list[dict]:
         """
         Generates audio for each script segment.
         Returns a list of dictionaries containing the segment, audio path,
@@ -65,9 +65,10 @@ class VoiceEngine:
             filename = f"{job_id}_seg_{idx:03d}_{uuid.uuid4().hex[:6]}.mp3"
             filepath = self.output_dir / filename
             
+            voice_to_use = custom_voice if custom_voice else self.settings.tts.voice
             communicate = edge_tts.Communicate(
                 text=segment.text,
-                voice=self.settings.tts.voice,
+                voice=voice_to_use,
                 rate=self.settings.tts.rate,
                 volume=self.settings.tts.volume,
                 pitch=self.settings.tts.pitch

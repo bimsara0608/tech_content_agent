@@ -559,7 +559,8 @@ async def process_audio_pipeline(
             
         # 3. Generate TTS Audio
         voice_engine = VoiceEngine(settings)
-        audio_results = await voice_engine.generate_audio(job_id, spec.script)
+        custom_voice = context.user_data.get(f"selected_voice_{job_id}")
+        audio_results = await voice_engine.generate_audio(job_id, spec.script, custom_voice=custom_voice)
         
         # 4. Log actual TTS duration vs target
         actual_tts_duration = sum(r.get("actual_duration_seconds", 0) for r in audio_results)
@@ -597,6 +598,9 @@ async def process_audio_pipeline(
             [
                 InlineKeyboardButton("✅ Approve Audio", callback_data=f"approve-audio_{job_id}"),
                 InlineKeyboardButton("✏️ Revise Audio", callback_data=f"revise-audio_{job_id}")
+            ],
+            [
+                InlineKeyboardButton("🗣️ Change Voice", callback_data=f"change-voice_{job_id}")
             ]
         ]
         

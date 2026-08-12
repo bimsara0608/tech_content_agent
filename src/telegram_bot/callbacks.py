@@ -35,6 +35,12 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         return
         
     action, job_id = parts
+    
+    voice_name = None
+    if action.startswith("setvoice-"):
+        voice_name = action.split("-", 1)[1]
+        action = "setvoice"
+        
     set_correlation_id(f"callback-{job_id[-8:]}")
     logger.info(f"User clicked '{action}' for Job {job_id}")
     
@@ -92,3 +98,40 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         # We reuse the waiting_for_revision state, but since the job is in WAITING_AUDIO_APPROVAL,
         # it will be handled appropriately in handle_message to loop back to audio generation.
         context.user_data["waiting_for_revision"] = job_id
+
+    elif action == "change-voice":
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        
+        # List of premium edge-tts voices
+        voices = [
+            ("en-US-SteffanNeural", "US Male (Steffan)"),
+            ("en-US-ChristopherNeural", "US Male (Christopher)"),
+            ("en-US-MichelleNeural", "US Female (Michelle)"),
+            ("en-GB-RyanNeural", "UK Male (Ryan)"),
+            ("en-GB-SoniaNeural", "UK Female (Sonia)"),
+            ("en-AU-WilliamNeural", "AU Male (William)")
+        ]
+        
+        current_voice = context.user_data.get(f"selected_voice_{job_id}", settings.tts.voice)
+        
+        keyboard = []
+        for v_code, v_name in voices:
+            display_name = f"{v_name} [Current]" if v_code == current_voice else v_name
+            # Format: setvoice-<voice>_<jobid>
+            keyboard.append([InlineKeyboardButton(display_name, callback_data=f"setvoice-{v_code}_{job_id}")])
+            
+        await query.edit_message_caption(
+            caption="🗣️ <b>Select a Voice</b>\n\nChoose a new voice below to immediately regenerate the audio preview:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        
+    elif action == "setvoice":
+        context.user_data[f"selected_voice_{job_id}"] = voice_name
+        await query.edit_message_caption(
+            caption="⏳ <b>Generating new audio preview...</b>",
+            parse_mode="HTML"
+        )
+        
+        from src.telegram_bot.handlers import process_audio_pipeline
+        asyncio.create_task(process_audio_pipeline(query.message.chat_id, context, job_id))
