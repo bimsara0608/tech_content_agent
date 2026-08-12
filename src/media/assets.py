@@ -99,6 +99,7 @@ class AssetManager:
                     "-f", "b", # best video/audio format
                     "-o", str(output_path),
                     "--no-playlist",
+                    "--extractor-args", "youtube:player_client=android",
                     source_url
                 ]
                 process = await asyncio.create_subprocess_exec(
@@ -112,7 +113,7 @@ class AssetManager:
                     logger.info(f"Successfully downloaded source media via yt-dlp to {output_path.name}")
                     return str(output_path), media_type
                 else:
-                    logger.warning(f"yt-dlp download failed: {stderr.decode().strip()}. Falling back to raw HTTP get.")
+                    logger.warning(f"yt-dlp download failed: {stderr.decode(errors='replace').strip()}. Falling back to raw HTTP get.")
 
             logger.info(f"Downloading media directly via HTTP from {media_url}")
             async with httpx.AsyncClient(timeout=60.0) as client:
