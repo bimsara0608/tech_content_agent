@@ -35,6 +35,11 @@ class YouTubeAdapter(SourceAdapter):
             'no_warnings': True,
             'dump_single_json': True,
             'extract_flat': False,
+            'extractor_args': {
+                'youtube': {
+                    'player_client': ['android']
+                }
+            }
         }
         
         try:
