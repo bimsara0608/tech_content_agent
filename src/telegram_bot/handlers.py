@@ -666,7 +666,10 @@ async def process_video_pipeline(
                 video=video_file,
                 caption=f"Here is your final video for <code>{html.escape(plan.job_id[-8:])}</code>!",
                 parse_mode="HTML",
-                supports_streaming=True
+                supports_streaming=True,
+                read_timeout=120,
+                write_timeout=120,
+                connect_timeout=120
             )
             
     except Exception as e:
