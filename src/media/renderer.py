@@ -79,7 +79,7 @@ class VideoRenderer:
                 f"drawtext=fontfile='{font_file_escaped}':"
                 f"text='{safe_text}':"
                 f"fontcolor=white:"
-                f"fontsize=56:"
+                f"fontsize=64:"
                 f"bordercolor=black:"
                 f"borderw=4:"
                 f"x='(w-text_w)/2':"
@@ -92,7 +92,8 @@ class VideoRenderer:
         drawtext_chain = ",".join(drawtext_filters)
         # Scale + pixel-format + caption overlay
         video_filter_chain = (
-            f"scale=trunc(iw/2)*2:trunc(ih/2)*2,"
+            f"scale=1080:1920:force_original_aspect_ratio=decrease,"
+            f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2,"
             f"format=yuv420p,"
             f"{drawtext_chain}"
         )
