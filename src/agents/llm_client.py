@@ -92,10 +92,15 @@ class LLMClient:
             data_dict = json.loads(content)
             
             # Handle the edge case where the LLM wrapped the JSON object in a list
-            if isinstance(data_dict, list) and len(data_dict) == 1 and isinstance(data_dict[0], dict):
-                data_dict = data_dict[0]
-            elif not isinstance(data_dict, dict):
-                raise ValueError(f"Expected a JSON object, but got {type(data_dict).__name__}")
+            if isinstance(data_dict, list):
+                # Find the first dictionary in the list
+                dict_items = [item for item in data_dict if isinstance(item, dict)]
+                if dict_items:
+                    data_dict = dict_items[0]
+                    
+            if not isinstance(data_dict, dict):
+                logger.error(f"LLM returned invalid JSON structure: {content}")
+                raise ValueError(f"Expected a JSON object, but got {type(data_dict).__name__}: {content}")
                 
             # 2. Validate the Dictionary against our Pydantic Model
             validated_data = response_model(**data_dict)
