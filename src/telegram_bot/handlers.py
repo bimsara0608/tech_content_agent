@@ -587,7 +587,7 @@ async def process_audio_pipeline(
         renderer = VideoRenderer(settings)
         merged_audio_path = await renderer.concat_tts_audio(plan)
         
-        # Cache the plan for the video pipeline
+        # Cache the plan for the video pipeline as the "latest" plan
         context.user_data[f"render_plan_{job_id}"] = plan
         
         await job_manager.update_job_state(job_id, JobState.WAITING_AUDIO_APPROVAL)
@@ -606,7 +606,7 @@ async def process_audio_pipeline(
         
         import html
         with open(merged_audio_path, 'rb') as audio_file:
-            await context.bot.send_audio(
+            audio_msg = await context.bot.send_audio(
                 chat_id=chat_id,
                 audio=audio_file,
                 caption=f"🔊 <b>Audio Preview Ready</b>\n\nListen to the AI narration for <code>{html.escape(spec.topic)}</code>. If the pronunciation and pacing sound good, click Approve to render the final video!",
@@ -614,13 +614,16 @@ async def process_audio_pipeline(
                 reply_markup=InlineKeyboardMarkup(keyboard)
             )
             
+            # Cache the exact plan linked to this specific message so older previews can still be approved
+            context.user_data[f"render_plan_{job_id}_{audio_msg.message_id}"] = plan
+            
     except Exception as e:
         logger.exception(f"Audio Pipeline failed for Job {job_id}")
         await job_manager.update_job_state(job_id, JobState.FAILED_RETRYABLE, error_msg=str(e))
         await status_msg.edit_text(f"❌ Audio Pipeline Failed\n\nError: {str(e)}")
 
 async def process_video_pipeline(
-    chat_id: int, context: ContextTypes.DEFAULT_TYPE, job_id: str
+    chat_id: int, context: ContextTypes.DEFAULT_TYPE, job_id: str, message_id: int = 0
 ) -> None:
     """Orchestrates the final Video Rendering Pipeline after audio approval."""
     from src.state.machine import JobState
@@ -637,7 +640,12 @@ async def process_video_pipeline(
     )
     
     try:
-        plan = context.user_data.get(f"render_plan_{job_id}")
+        # First try to fetch the plan for this exact audio message
+        plan = context.user_data.get(f"render_plan_{job_id}_{message_id}")
+        if not plan:
+            # Fallback to the latest plan generated
+            plan = context.user_data.get(f"render_plan_{job_id}")
+            
         if not plan:
             raise ValueError("RenderPlan not found in memory. Please regenerate the draft.")
             

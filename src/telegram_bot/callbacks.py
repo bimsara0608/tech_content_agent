@@ -98,7 +98,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             context.user_data.pop("waiting_for_revision")
             
         from src.telegram_bot.handlers import process_video_pipeline
-        asyncio.create_task(process_video_pipeline(query.message.chat_id, context, job_id))
+        asyncio.create_task(process_video_pipeline(query.message.chat_id, context, job_id, query.message.message_id))
 
     elif action == "revise-audio":
         await query.edit_message_caption(
@@ -129,9 +129,22 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         
     elif action == "setvoice":
         context.user_data[f"selected_voice_{job_id}"] = voice_name
+        
+        # Restore the original buttons on this old message so the user can still approve it later!
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        keyboard = [
+            [
+                InlineKeyboardButton("✅ Approve Audio", callback_data=f"approve-audio_{job_id}"),
+                InlineKeyboardButton("✏️ Revise Audio", callback_data=f"revise-audio_{job_id}")
+            ],
+            [
+                InlineKeyboardButton("🗣️ Change Voice", callback_data=f"change-voice_{job_id}")
+            ]
+        ]
         await query.edit_message_caption(
-            caption="⏳ <b>Generating new audio preview...</b>",
-            parse_mode="HTML"
+            caption="🔊 <b>Audio Preview Ready</b>\n\nListen to the AI narration. If the pronunciation and pacing sound good, click Approve to render the final video!",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(keyboard)
         )
         
         from src.telegram_bot.handlers import process_audio_pipeline
