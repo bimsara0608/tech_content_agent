@@ -36,18 +36,14 @@ class VideoRenderer:
         self.brand_dir = Path(settings.paths.brand_dir)
         self.font_path = self.brand_dir / "font.ttf"
 
-    async def render(self, plan: RenderPlan) -> str:
+    async def concat_tts_audio(self, plan: RenderPlan) -> str:
         """
-        Executes FFmpeg to render the final video.
-        Returns the path to the completed .mp4 file.
+        Concatenates all TTS audio segments from the RenderPlan into a single .mp3.
+        Returns the path to the merged audio file.
         """
-        logger.info(f"VideoRenderer starting render for Job {plan.job_id}")
-
         concat_txt_path = self.renders_dir / f"{plan.job_id}_concat.txt"
         merged_audio_path = self.renders_dir / f"{plan.job_id}_audio.mp3"
-        final_video_path = self.renders_dir / f"{plan.job_id}_final.mp4"
 
-        # ── Step 1: Concatenate TTS audio segments into a single mp3 ─────────
         with open(concat_txt_path, "w") as f:
             last_audio_path = None
             for cue in plan.cues:
@@ -66,6 +62,17 @@ class VideoRenderer:
         ]
         logger.info("Merging TTS audio tracks...")
         await self._run_command(concat_cmd)
+        return str(merged_audio_path)
+
+    async def render(self, plan: RenderPlan) -> str:
+        """
+        Executes FFmpeg to render the final video.
+        Returns the path to the completed .mp4 file.
+        """
+        logger.info(f"VideoRenderer starting render for Job {plan.job_id}")
+
+        merged_audio_path = await self.concat_tts_audio(plan)
+        final_video_path = self.renders_dir / f"{plan.job_id}_final.mp4"
 
         # ── Step 2: Build DrawText filter chain for captions ─────────────────
         # On Windows, the fontfile path inside filtergraph needs colons escaped

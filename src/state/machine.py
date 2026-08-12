@@ -48,6 +48,8 @@ class JobState(StrEnum):
     CONTENT_REVISION = "CONTENT_REVISION"
     CONTENT_APPROVED = "CONTENT_APPROVED"
     MEDIA_PLANNING = "MEDIA_PLANNING"
+    WAITING_AUDIO_APPROVAL = "WAITING_AUDIO_APPROVAL"
+    AUDIO_APPROVED = "AUDIO_APPROVED"
     RENDERING = "RENDERING"
     AUTOMATED_REVIEW = "AUTOMATED_REVIEW"
     VIDEO_READY_FOR_USER = "VIDEO_READY_FOR_USER"
@@ -96,8 +98,11 @@ _TRANSITIONS: list[Transition] = [
     ),
     Transition(JobState.CONTENT_REVISION, JobState.ANALYZING, "Re-analyze with revisions"),
     Transition(JobState.CONTENT_APPROVED, JobState.MEDIA_PLANNING, "Start media planning"),
-    Transition(JobState.MEDIA_PLANNING, JobState.RENDERING, "Start rendering"),
-    Transition(JobState.RENDERING, JobState.AUTOMATED_REVIEW, "Render complete, start review"),
+    Transition(JobState.MEDIA_PLANNING, JobState.WAITING_AUDIO_APPROVAL, "Wait for audio preview approval"),
+    Transition(JobState.WAITING_AUDIO_APPROVAL, JobState.AUDIO_APPROVED, "Audio approved by user"),
+    Transition(JobState.WAITING_AUDIO_APPROVAL, JobState.CONTENT_REVISION, "Audio rejected, user requested revision"),
+    Transition(JobState.AUDIO_APPROVED, JobState.RENDERING, "Start video rendering"),
+    Transition(JobState.RENDERING, JobState.AUTOMATED_REVIEW, "Render complete, checking duration"),
     Transition(
         JobState.AUTOMATED_REVIEW,
         JobState.VIDEO_READY_FOR_USER,

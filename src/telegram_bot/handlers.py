@@ -507,10 +507,10 @@ async def process_editorial_revision(
             f"❌ <b>Editorial Agent Revision Failed</b>\n\nError: {html.escape(str(e))}", parse_mode="HTML"
         )
 
-async def process_media_pipeline(
+async def process_audio_pipeline(
     chat_id: int, context: ContextTypes.DEFAULT_TYPE, job_id: str
 ) -> None:
-    """Orchestrates the entire Stage 4 Video Rendering Pipeline."""
+    """Orchestrates the Audio Generation and Preview step."""
     from src.state.machine import JobState
     from src.telegram_bot.job_manager import JobManager
     from src.agents.editorial import EditorialAgent, calculate_loop_count
@@ -579,32 +579,87 @@ async def process_media_pipeline(
             loop_count=loop_count,
         )
         
-        # 6. Render Video with FFmpeg
-        await job_manager.update_job_state(job_id, JobState.RENDERING)
+        # 6. Build Audio Preview
         await status_msg.edit_text(
-            "🎬 **Media Pipeline**\n\n🔥 Rendering Final Video (this may take a minute)...",
-            parse_mode="Markdown",
+            "🎬 **Media Pipeline**\n\n🔊 Merging Audio Preview...", parse_mode="Markdown"
         )
+        renderer = VideoRenderer(settings)
+        merged_audio_path = await renderer.concat_tts_audio(plan)
+        
+        # Cache the plan for the video pipeline
+        context.user_data[f"render_plan_{job_id}"] = plan
+        
+        await job_manager.update_job_state(job_id, JobState.WAITING_AUDIO_APPROVAL)
+        await status_msg.delete()
+        
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        keyboard = [
+            [
+                InlineKeyboardButton("✅ Approve Audio", callback_data=f"approve-audio_{job_id}"),
+                InlineKeyboardButton("✏️ Revise Audio", callback_data=f"revise-audio_{job_id}")
+            ]
+        ]
+        
+        import html
+        with open(merged_audio_path, 'rb') as audio_file:
+            await context.bot.send_audio(
+                chat_id=chat_id,
+                audio=audio_file,
+                caption=f"🔊 <b>Audio Preview Ready</b>\n\nListen to the AI narration for <code>{html.escape(spec.topic)}</code>. If the pronunciation and pacing sound good, click Approve to render the final video!",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+            
+    except Exception as e:
+        logger.exception(f"Audio Pipeline failed for Job {job_id}")
+        await job_manager.update_job_state(job_id, JobState.FAILED_RETRYABLE, error_msg=str(e))
+        await status_msg.edit_text(f"❌ Audio Pipeline Failed\n\nError: {str(e)}")
+
+async def process_video_pipeline(
+    chat_id: int, context: ContextTypes.DEFAULT_TYPE, job_id: str
+) -> None:
+    """Orchestrates the final Video Rendering Pipeline after audio approval."""
+    from src.state.machine import JobState
+    from src.telegram_bot.job_manager import JobManager
+    from src.media.renderer import VideoRenderer
+    
+    settings = context.bot_data.get("settings")
+    job_manager = JobManager(settings)
+    
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id, 
+        text="🔥 **Rendering Final Video...**\n*(This may take a minute)*", 
+        parse_mode="Markdown"
+    )
+    
+    try:
+        plan = context.user_data.get(f"render_plan_{job_id}")
+        if not plan:
+            raise ValueError("RenderPlan not found in memory. Please regenerate the draft.")
+            
+        await job_manager.update_job_state(job_id, JobState.RENDERING)
+        
         renderer = VideoRenderer(settings)
         final_video_path = await renderer.render(plan)
         
-        # 7. Success
         await job_manager.update_job_state(job_id, JobState.VIDEO_READY_FOR_USER)
         await status_msg.edit_text(
             "✅ **Video Rendered Successfully!** Sending...", parse_mode="Markdown"
         )
         
+        import html
         with open(final_video_path, 'rb') as video_file:
             await context.bot.send_video(
                 chat_id=chat_id,
                 video=video_file,
-                caption=f"Here is your final video for `{spec.topic}`!",
+                caption=f"Here is your final video for <code>{html.escape(plan.job_id[-8:])}</code>!",
+                parse_mode="HTML",
                 supports_streaming=True
             )
             
     except Exception as e:
-        logger.exception(f"Media Pipeline failed for Job {job_id}")
+        logger.exception(f"Video Pipeline failed for Job {job_id}")
         await job_manager.update_job_state(job_id, JobState.FAILED_RETRYABLE, error_msg=str(e))
-        await status_msg.edit_text(f"❌ Media Pipeline Failed\n\nError: {str(e)}")
+        await status_msg.edit_text(f"❌ Video Pipeline Failed\n\nError: {str(e)}")
 
 

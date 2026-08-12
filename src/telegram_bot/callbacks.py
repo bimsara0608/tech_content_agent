@@ -56,8 +56,8 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             context.user_data.pop("waiting_for_revision")
             
         # Trigger Media Planning (Stage 4)
-        from src.telegram_bot.handlers import process_media_pipeline
-        asyncio.create_task(process_media_pipeline(query.message.chat_id, context, job_id))
+        from src.telegram_bot.handlers import process_audio_pipeline
+        asyncio.create_task(process_audio_pipeline(query.message.chat_id, context, job_id))
         
     elif action == "revise":
         # The user wants to revise
@@ -67,4 +67,28 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         )
         
         # Make sure the conversational state is tracking this job
+        context.user_data["waiting_for_revision"] = job_id
+
+    elif action == "approve-audio":
+        await job_manager.update_job_state(job_id, JobState.AUDIO_APPROVED)
+        
+        await query.edit_message_text(
+            text=f"{query.message.text}\n\n🔊 **AUDIO APPROVED!**\nMoving to Video Rendering...",
+            parse_mode="Markdown"
+        )
+        
+        if context.user_data.get("waiting_for_revision") == job_id:
+            context.user_data.pop("waiting_for_revision")
+            
+        from src.telegram_bot.handlers import process_video_pipeline
+        asyncio.create_task(process_video_pipeline(query.message.chat_id, context, job_id))
+
+    elif action == "revise-audio":
+        await query.edit_message_text(
+            text=f"{query.message.text}\n\n✏️ **AUDIO REVISION REQUESTED**\nPlease reply to this message with your instructions on how to fix the narration.",
+            parse_mode="Markdown"
+        )
+        
+        # We reuse the waiting_for_revision state, but since the job is in WAITING_AUDIO_APPROVAL,
+        # it will be handled appropriately in handle_message to loop back to audio generation.
         context.user_data["waiting_for_revision"] = job_id
