@@ -72,9 +72,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     elif action == "approve-audio":
         await job_manager.update_job_state(job_id, JobState.AUDIO_APPROVED)
         
-        await query.edit_message_text(
-            text=f"{query.message.text}\n\n🔊 **AUDIO APPROVED!**\nMoving to Video Rendering...",
-            parse_mode="Markdown"
+        await query.edit_message_caption(
+            caption=f"{query.message.caption}\n\n✅ <b>AUDIO APPROVED!</b>\nMoving to Video Rendering...",
+            parse_mode="HTML"
         )
         
         if context.user_data.get("waiting_for_revision") == job_id:
@@ -84,9 +84,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         asyncio.create_task(process_video_pipeline(query.message.chat_id, context, job_id))
 
     elif action == "revise-audio":
-        await query.edit_message_text(
-            text=f"{query.message.text}\n\n✏️ **AUDIO REVISION REQUESTED**\nPlease reply to this message with your instructions on how to fix the narration.",
-            parse_mode="Markdown"
+        await query.edit_message_caption(
+            caption=f"{query.message.caption}\n\n✏️ <b>AUDIO REVISION REQUESTED</b>\nPlease reply to this message with your instructions on how to fix the narration.",
+            parse_mode="HTML"
         )
         
         # We reuse the waiting_for_revision state, but since the job is in WAITING_AUDIO_APPROVAL,
