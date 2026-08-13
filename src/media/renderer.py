@@ -78,6 +78,21 @@ class VideoRenderer:
         # On Windows, the fontfile path inside filtergraph needs colons escaped
         font_file_escaped = self.font_path.absolute().as_posix().replace(":", "\\:")
 
+        # For portrait (h≈1920): 64px. For landscape (h≈1080): 64px equivalent.
+        # We can't use conditionals inside filtergraph at this stage so we compute
+        # a fixed pixel value based on what the actual output resolution will be.
+        is_landscape_pre = (
+            plan.source_width > 0
+            and plan.source_height > 0
+            and plan.source_width > plan.source_height
+        )
+        if is_landscape_pre:
+            # Landscape output height = source height (no scaling applied)
+            font_size = max(48, plan.source_height // 17)  # ≈64px for 1080p
+        else:
+            # Portrait output height = 1920px after normalization
+            font_size = 64
+
         drawtext_filters = []
         for cue in plan.cues:
             safe_text = cue.text.replace("'", "\u2019").replace(":", "\\:")
@@ -86,7 +101,7 @@ class VideoRenderer:
                 f"drawtext=fontfile='{font_file_escaped}':"
                 f"text='{safe_text}':"
                 f"fontcolor=white:"
-                f"fontsize=h/30:"
+                f"fontsize={font_size}:"
                 f"bordercolor=black:"
                 f"borderw=4:"
                 f"x='(w-text_w)/2':"
