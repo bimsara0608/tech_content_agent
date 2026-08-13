@@ -34,6 +34,8 @@ class RenderPlan(BaseModel):
     source_media_type: str
     source_duration_sec: float = 0.0      # Duration of the original clip
     loop_count: int = 1                   # How many times the clip must loop
+    source_width: int = 0                 # Pixel width of source video (0 = unknown)
+    source_height: int = 0                # Pixel height of source video (0 = unknown)
 
 
 class ShotPlanner:
@@ -72,6 +74,30 @@ class ShotPlanner:
         except Exception as e:
             logger.error(f"Failed to run ffprobe: {e}")
             return 3.0
+
+    async def get_video_dimensions(self, filepath: str) -> tuple[int, int]:
+        """Returns (width, height) of a video file using ffprobe."""
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=width,height",
+            "-of", "csv=p=0",
+            filepath
+        ]
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            stdout, _ = await process.communicate()
+            if process.returncode == 0 and stdout:
+                parts = stdout.decode().strip().split(",")
+                if len(parts) == 2:
+                    return int(parts[0]), int(parts[1])
+        except Exception as e:
+            logger.error(f"Failed to detect video dimensions: {e}")
+        return 0, 0
             
     async def build_plan(
         self,
@@ -127,6 +153,12 @@ class ShotPlanner:
                 cues.append(cue)
                 current_time += chunk_duration
             
+        # Detect video dimensions for orientation-aware rendering
+        source_width, source_height = 0, 0
+        if media_type == "video":
+            source_width, source_height = await self.get_video_dimensions(source_media_path)
+            logger.info(f"Source video dimensions: {source_width}x{source_height}")
+        
         plan = RenderPlan(
             job_id=job_id,
             cues=cues,
@@ -135,6 +167,8 @@ class ShotPlanner:
             source_media_type=media_type,
             source_duration_sec=source_duration_sec,
             loop_count=loop_count,
+            source_width=source_width,
+            source_height=source_height,
         )
         
         logger.info(

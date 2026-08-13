@@ -86,24 +86,45 @@ class VideoRenderer:
                 f"drawtext=fontfile='{font_file_escaped}':"
                 f"text='{safe_text}':"
                 f"fontcolor=white:"
-                f"fontsize=64:"
+                f"fontsize=h/30:"
                 f"bordercolor=black:"
                 f"borderw=4:"
                 f"x='(w-text_w)/2':"
-                f"y='(h*0.75)':"
+                f"y='(h*0.82)':"
                 f"text_align=M+C:"
                 f"enable='{enable_expr}'"
             )
             drawtext_filters.append(f_str)
 
         drawtext_chain = ",".join(drawtext_filters)
-        # Scale + pixel-format + caption overlay
-        video_filter_chain = (
-            f"scale=1080:1920:force_original_aspect_ratio=decrease,"
-            f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2,"
-            f"format=yuv420p,"
-            f"{drawtext_chain}"
+
+        # ── Step 3: Build orientation-aware video filter chain ─────────────────
+        is_landscape = (
+            plan.source_width > 0
+            and plan.source_height > 0
+            and plan.source_width > plan.source_height
         )
+
+        if is_landscape:
+            # Landscape video: preserve original dimensions, just apply pixel
+            # format normalization and overlay captions. No letterboxing!
+            logger.info(
+                f"Landscape source detected ({plan.source_width}x{plan.source_height}). "
+                "Skipping letterbox normalization."
+            )
+            video_filter_chain = (
+                f"format=yuv420p,"
+                f"{drawtext_chain}"
+            )
+        else:
+            # Portrait or unknown: normalize to 1080x1920 so captions are
+            # correctly sized for Shorts / Reels output.
+            video_filter_chain = (
+                f"scale=1080:1920:force_original_aspect_ratio=decrease,"
+                f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2,"
+                f"format=yuv420p,"
+                f"{drawtext_chain}"
+            )
 
         # ── Step 3: Decide audio strategy and build the render command ────────
         is_video_source = plan.source_media_type == "video"
