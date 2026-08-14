@@ -63,9 +63,10 @@ class LLMClient:
         full_system_prompt = (
             f"{system_prompt}\n\n"
             f"IMPORTANT: You MUST respond with ONLY a valid JSON object containing the ACTUAL DATA.\n"
-            f"Do NOT output the JSON schema definition itself. You must POPULATE the fields described in the schema with your generated content.\n"
+            f"Do NOT output the JSON schema definition itself (do not output 'type', 'properties', or '$defs'). "
+            f"You must POPULATE the actual fields with your generated content.\n"
             f"Do NOT wrap it in Markdown formatting (no ```json or ```). "
-            f"Your output must strictly adhere to this JSON schema structure:\n"
+            f"Your output must strictly adhere to the shape described in this schema:\n"
             f"{json.dumps(response_model.model_json_schema(), indent=2)}"
         )
         

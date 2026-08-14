@@ -186,7 +186,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             # The user typed a revision request!
             # We pop it so they don't get stuck in revision state
             context.user_data.pop("waiting_for_revision")
-            await process_editorial_revision(update, context, job_to_revise, text)
+            revision_target = context.user_data.pop("revision_target", "content")
+            
+            if revision_target == "caption":
+                platform = context.user_data.pop("current_platform", "youtube")
+                await process_caption_revision(update, context, job_to_revise, platform, text)
+            else:
+                await process_editorial_revision(update, context, job_to_revise, text)
         elif job_for_insight := context.user_data.get("waiting_for_insight"):
             # The user provided their insight!
             context.user_data.pop("waiting_for_insight")
@@ -421,7 +427,10 @@ async def process_editorial_draft(
     except Exception as e:
         logger.exception(f"Editorial Agent failed for Job {job_id}")
         await job_manager.update_job_state(job_id, JobState.FAILED_RETRYABLE, error_msg=str(e))
-        await status_msg.edit_text(f"❌ <b>Editorial Agent Failed</b>\n\nError: {html.escape(str(e))}", parse_mode="HTML")
+        error_text = str(e)
+        if len(error_text) > 2000:
+            error_text = error_text[:2000] + "... [truncated]"
+        await status_msg.edit_text(f"❌ <b>Editorial Agent Failed</b>\n\nError: {html.escape(error_text)}", parse_mode="HTML")
 
 async def process_editorial_revision(
     update: Update,
@@ -503,8 +512,11 @@ async def process_editorial_revision(
     except Exception as e:
         logger.exception(f"Editorial Agent revision failed for Job {job_id}")
         await job_manager.update_job_state(job_id, JobState.FAILED_RETRYABLE, error_msg=str(e))
+        error_text = str(e)
+        if len(error_text) > 2000:
+            error_text = error_text[:2000] + "... [truncated]"
         await status_msg.edit_text(
-            f"❌ <b>Editorial Agent Revision Failed</b>\n\nError: {html.escape(str(e))}", parse_mode="HTML"
+            f"❌ <b>Editorial Agent Revision Failed</b>\n\nError: {html.escape(error_text)}", parse_mode="HTML"
         )
 
 async def process_audio_pipeline(
@@ -659,13 +671,22 @@ async def process_video_pipeline(
             "✅ **Video Rendered Successfully!** Sending...", parse_mode="Markdown"
         )
         
+        # Save final video path for publishing
+        context.user_data[f"final_video_path_{job_id}"] = final_video_path
+        
         import html
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        keyboard = [[
+            InlineKeyboardButton("✅ Approve Video", callback_data=f"approve-video_{job_id}")
+        ]]
+        
         with open(final_video_path, 'rb') as video_file:
             await context.bot.send_video(
                 chat_id=chat_id,
                 video=video_file,
-                caption=f"Here is your final video for <code>{html.escape(plan.job_id[-8:])}</code>!",
+                caption=f"Here is your final video for <code>{html.escape(plan.job_id[-8:])}</code>!\n\nClick Approve below to move to Publishing.",
                 parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(keyboard),
                 supports_streaming=True,
                 read_timeout=120,
                 write_timeout=120,
@@ -678,3 +699,225 @@ async def process_video_pipeline(
         await status_msg.edit_text(f"❌ Video Pipeline Failed\n\nError: {str(e)}")
 
 
+async def process_publishing_pipeline(chat_id: int, context: ContextTypes.DEFAULT_TYPE, job_id: str):
+    """Transition to WAITING_PLATFORM_SELECTION and ask user where to post."""
+    from src.telegram_bot.job_manager import JobManager
+    from src.state.machine import JobState
+    
+    settings = context.application.bot_data["settings"]
+    job_manager = JobManager(settings)
+    await job_manager.update_job_state(job_id, JobState.FINAL_APPROVED)
+    await job_manager.update_job_state(job_id, JobState.WAITING_PLATFORM_SELECTION)
+    
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    keyboard = [
+        [
+            InlineKeyboardButton("📎 LinkedIn", callback_data=f"publish-linkedin_{job_id}"),
+            InlineKeyboardButton("🩳 YT Shorts", callback_data=f"publish-youtube_{job_id}")
+        ],
+        [
+            InlineKeyboardButton("🎵 TikTok", callback_data=f"publish-tiktok_{job_id}"),
+            InlineKeyboardButton("📸 Instagram", callback_data=f"publish-instagram_{job_id}")
+        ],
+        [
+            InlineKeyboardButton("👥 Facebook", callback_data=f"publish-facebook_{job_id}")
+        ]
+    ]
+    
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text="🎉 **Video is finalized!** Where do you want to post it?",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFAULT_TYPE, job_id: str, platform: str, message_id_to_edit: int):
+    """Generates a caption for a specific platform and asks for approval."""
+    from src.telegram_bot.job_manager import JobManager
+    from src.state.machine import JobState
+    
+    settings = context.application.bot_data["settings"]
+    job_manager = JobManager(settings)
+    await job_manager.update_job_state(job_id, JobState.WAITING_CAPTION_APPROVAL)
+    
+    # Store current platform in state
+    context.user_data["current_platform"] = platform
+    context.user_data["current_job"] = job_id
+    
+    # Fetch spec from database
+    from src.agents.editorial import EditorialAgent
+    editorial = EditorialAgent(settings)
+    spec, *_ = await editorial._get_story_spec_full(job_id)
+    
+    if not spec:
+        await context.bot.edit_message_text(
+            chat_id=chat_id, message_id=message_id_to_edit, text="❌ Error: StorySpec not found in database."
+        )
+        return
+        
+    await context.bot.edit_message_text(
+        chat_id=chat_id, message_id=message_id_to_edit, text=f"⏳ Generating {platform} caption..."
+    )
+    
+    settings = context.application.bot_data["settings"]
+    
+    try:
+        if platform == "youtube":
+            from src.agents.publishers.youtube import YoutubeCaptionAgent
+            agent = YoutubeCaptionAgent(settings)
+            caption = await agent.generate_caption(spec)
+            context.user_data[f"caption_{platform}_{job_id}"] = caption
+            
+            caption_text = f"🩳 **YouTube Shorts Caption**\n─────────────────────────────\n**Title:** {caption.title}\n\n**Description:**\n{caption.description}"
+        elif platform == "tiktok":
+            from src.agents.publishers.tiktok import TiktokCaptionAgent
+            from src.agents.llm_client import LLMClient
+            agent = TiktokCaptionAgent(LLMClient(settings))
+            caption = await agent.generate_caption(spec)
+            context.user_data[f"caption_{platform}_{job_id}"] = caption
+            
+            caption_text = f"🎵 **TikTok Caption**\n─────────────────────────────\n{caption}"
+        else:
+            await context.bot.edit_message_text(
+                chat_id=chat_id, message_id=message_id_to_edit, text=f"⚠️ Platform {platform} not fully implemented yet."
+            )
+            # Revert state
+            await job_manager.update_job_state(job_id, JobState.WAITING_PLATFORM_SELECTION)
+            return
+            
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        keyboard = [
+            [
+                InlineKeyboardButton("✅ Approve & Post", callback_data=f"approve-caption-{platform}_{job_id}"),
+                InlineKeyboardButton("✏️ Revise Caption", callback_data=f"revise-caption-{platform}_{job_id}")
+            ],
+            [
+                InlineKeyboardButton("🔙 Back to Platforms", callback_data=f"back-to-platforms_{job_id}")
+            ]
+        ]
+        
+        await context.bot.edit_message_text(
+            chat_id=chat_id, 
+            message_id=message_id_to_edit,
+            text=caption_text,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        
+    except Exception as e:
+        logger.exception(f"Caption generation failed for {platform}")
+        error_text = str(e)
+        if len(error_text) > 2000:
+            error_text = error_text[:2000] + "... [truncated]"
+        await context.bot.edit_message_text(
+            chat_id=chat_id, message_id=message_id_to_edit, text=f"❌ Failed to generate caption:\n{error_text}"
+        )
+
+async def process_platform_publish(chat_id: int, context: ContextTypes.DEFAULT_TYPE, job_id: str, platform: str, message_id_to_edit: int):
+    """Uploads the video using the selected platform's publisher."""
+    from src.telegram_bot.job_manager import JobManager
+    from src.state.machine import JobState
+    
+    settings = context.application.bot_data["settings"]
+    job_manager = JobManager(settings)
+    await job_manager.update_job_state(job_id, JobState.PUBLISHING)
+    
+    await context.bot.edit_message_text(
+        chat_id=chat_id, message_id=message_id_to_edit, text=f"⏳ Uploading to {platform}..."
+    )
+    
+    settings = context.application.bot_data["settings"]
+    caption = context.user_data.get(f"caption_{platform}_{job_id}")
+    
+    from pathlib import Path
+    video_path = str(Path(settings.paths.renders_dir) / f"{job_id}_final.mp4")
+    
+    if not Path(video_path).exists():
+        await context.bot.edit_message_text(
+            chat_id=chat_id, message_id=message_id_to_edit, text="❌ Error: Final video file not found on disk."
+        )
+        return
+        
+    try:
+        if platform == "youtube":
+            from src.publishers.youtube_publisher import YoutubePublisher
+            publisher = YoutubePublisher(settings)
+            url = await publisher.upload_video(video_path, caption)
+            success_msg = f"✅ **Posted to YouTube Shorts!**\n🔗 [View Video]({url})"
+        elif platform == "tiktok":
+            from src.publishers.tiktok_publisher import TiktokPublisher
+            publisher = TiktokPublisher(settings)
+            url = await publisher.publish(video_path, caption)
+            success_msg = f"✅ **Posted to TikTok!**\n🔗 [View Video]({url})"
+        else:
+            success_msg = f"⚠️ Platform {platform} upload not implemented."
+            
+        await context.bot.edit_message_text(
+            chat_id=chat_id, 
+            message_id=message_id_to_edit, 
+            text=success_msg,
+            parse_mode="Markdown"
+        )
+        
+        # Loop back to platform selection
+        await process_publishing_pipeline(chat_id, context, job_id)
+        
+    except Exception as e:
+        logger.exception(f"Publishing failed for {platform}")
+        await context.bot.edit_message_text(
+            chat_id=chat_id, message_id=message_id_to_edit, text=f"❌ Failed to publish:\n{e}"
+        )
+        await job_manager.update_job_state(job_id, JobState.WAITING_PLATFORM_SELECTION)
+
+async def process_caption_revision(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    job_id: str,
+    platform: str,
+    instructions: str,
+) -> None:
+    """Regenerates a platform caption based on user instructions."""
+    from src.state.machine import JobState
+    from src.telegram_bot.job_manager import JobManager
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    
+    settings = context.bot_data.get("settings")
+    job_manager = JobManager(settings)
+    
+    status_msg = await update.message.reply_text(
+        f"🤖 **Rewriting the {platform} caption...**", parse_mode="Markdown"
+    )
+    
+    try:
+        current_caption = context.user_data.get(f"caption_{platform}_{job_id}")
+        if not current_caption:
+            raise ValueError("Could not find the current caption to revise.")
+            
+        if platform == "youtube":
+            from src.agents.publishers.youtube import YoutubeCaptionAgent
+            agent = YoutubeCaptionAgent(settings)
+            revised_caption = await agent.revise_caption(current_caption, instructions)
+            context.user_data[f"caption_{platform}_{job_id}"] = revised_caption
+            caption_text = f"🩳 **YouTube Shorts Caption (Revised)**\n─────────────────────────────\n**Title:** {revised_caption.title}\n\n**Description:**\n{revised_caption.description}"
+        else:
+            raise NotImplementedError(f"Caption revision for {platform} not implemented.")
+            
+        keyboard = [
+            [
+                InlineKeyboardButton("✅ Approve & Post", callback_data=f"approve-caption-{platform}_{job_id}"),
+                InlineKeyboardButton("✏️ Revise Caption", callback_data=f"revise-caption-{platform}_{job_id}")
+            ],
+            [
+                InlineKeyboardButton("🔙 Back to Platforms", callback_data=f"back-to-platforms_{job_id}")
+            ]
+        ]
+        
+        await status_msg.edit_text(
+            caption_text,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        
+    except Exception as e:
+        logger.exception("Caption revision failed")
+        await status_msg.edit_text(f"❌ <b>Caption Revision Failed</b>\n\nError: {e}", parse_mode="HTML")

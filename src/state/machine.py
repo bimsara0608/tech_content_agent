@@ -55,6 +55,8 @@ class JobState(StrEnum):
     VIDEO_READY_FOR_USER = "VIDEO_READY_FOR_USER"
     VIDEO_REVISION = "VIDEO_REVISION"
     FINAL_APPROVED = "FINAL_APPROVED"
+    WAITING_PLATFORM_SELECTION = "WAITING_PLATFORM_SELECTION"
+    WAITING_CAPTION_APPROVAL = "WAITING_CAPTION_APPROVAL"
     PUBLISHING = "PUBLISHING"
     PUBLISHED = "PUBLISHED"
     ARCHIVED = "ARCHIVED"
@@ -133,8 +135,12 @@ _TRANSITIONS: list[Transition] = [
         JobState.CONTENT_REVISION,
         "Core story change during video revision",
     ),
-    Transition(JobState.FINAL_APPROVED, JobState.PUBLISHING, "Start publishing"),
-    Transition(JobState.PUBLISHING, JobState.PUBLISHED, "All platforms published"),
+    Transition(JobState.FINAL_APPROVED, JobState.WAITING_PLATFORM_SELECTION, "Prompt user to select a platform"),
+    Transition(JobState.WAITING_PLATFORM_SELECTION, JobState.WAITING_CAPTION_APPROVAL, "Generate caption and wait for user approval"),
+    Transition(JobState.WAITING_CAPTION_APPROVAL, JobState.WAITING_CAPTION_APPROVAL, "Caption revision requested"),
+    Transition(JobState.WAITING_CAPTION_APPROVAL, JobState.PUBLISHING, "Caption approved, start publishing to selected platform"),
+    Transition(JobState.PUBLISHING, JobState.WAITING_PLATFORM_SELECTION, "Upload successful, loop back to allow cross-posting"),
+    Transition(JobState.WAITING_PLATFORM_SELECTION, JobState.PUBLISHED, "User clicked Finish Publishing"),
     Transition(JobState.PUBLISHED, JobState.ARCHIVED, "Job archived"),
 
     # --- Failure transitions (from any non-terminal state) ---
@@ -210,8 +216,8 @@ def validate_transition(
     - Only FINAL_APPROVED can enter PUBLISHING
     - No publish from DRAFT_READY, CONTENT_APPROVED, or VIDEO_READY_FOR_USER
     """
-    # Rule: Only FINAL_APPROVED → PUBLISHING
-    if to_state == JobState.PUBLISHING and from_state != JobState.FINAL_APPROVED:
+    # Rule: Only WAITING_CAPTION_APPROVAL can enter PUBLISHING
+    if to_state == JobState.PUBLISHING and from_state != JobState.WAITING_CAPTION_APPROVAL:
         raise InvalidTransitionError(from_state, to_state, job_id)
 
     if not can_transition(from_state, to_state):
@@ -244,4 +250,6 @@ def is_user_action_required(state: JobState) -> bool:
         JobState.NEEDS_USER_INPUT,
         JobState.CONTENT_REVISION,
         JobState.VIDEO_REVISION,
+        JobState.WAITING_PLATFORM_SELECTION,
+        JobState.WAITING_CAPTION_APPROVAL,
     }

@@ -65,3 +65,8 @@ brand/fonts/*.ttf
 tests/output/
 .coverage
 htmlcov/
+
+# Config secrets
+config/*_secret.json
+config/*_token.json
+linkedin_state.json

@@ -149,3 +149,35 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         
         from src.telegram_bot.handlers import process_audio_pipeline
         asyncio.create_task(process_audio_pipeline(query.message.chat_id, context, job_id))
+        
+    elif action == "approve-video":
+        from src.telegram_bot.handlers import process_publishing_pipeline
+        await process_publishing_pipeline(query.message.chat_id, context, job_id)
+        
+    elif action.startswith("publish-"):
+        platform = action.split("-")[1]
+        from src.telegram_bot.handlers import generate_caption_for_platform
+        await generate_caption_for_platform(query.message.chat_id, context, job_id, platform, query.message.message_id)
+        
+    elif action == "back-to-platforms":
+        from src.telegram_bot.handlers import process_publishing_pipeline
+        await query.message.delete()
+        await process_publishing_pipeline(query.message.chat_id, context, job_id)
+        
+    elif action.startswith("approve-caption-"):
+        platform = action.split("-")[2]
+        from src.telegram_bot.handlers import process_platform_publish
+        await process_platform_publish(query.message.chat_id, context, job_id, platform, query.message.message_id)
+        
+    elif action.startswith("revise-caption-"):
+        platform = action.split("-")[2]
+        
+        await query.edit_message_text(
+            text=f"{query.message.text}\n\n✏️ **CAPTION REVISION REQUESTED**\nPlease reply to this message with your instructions on how to fix the caption for {platform}.",
+            parse_mode="Markdown"
+        )
+        
+        # Save state for the message handler to catch
+        context.user_data["waiting_for_revision"] = job_id
+        context.user_data["revision_target"] = "caption"
+        context.user_data["current_platform"] = platform

@@ -1,0 +1,72 @@
+"""
+YouTube OAuth Setup Script.
+
+Run this ONCE to authenticate with your YouTube channel.
+It will open a browser window for you to sign in with Google.
+After sign-in, it saves a token file that the bot will use permanently
+to upload Shorts without requiring you to log in again.
+
+Usage:
+    python -m src.setup_youtube
+"""
+
+from pathlib import Path
+
+from google_auth_oauthlib.flow import InstalledAppFlow
+from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
+
+SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+
+
+def setup_youtube():
+    config_dir = Path("config")
+    client_secret_path = config_dir / "youtube_client_secret.json"
+    token_path = config_dir / "youtube_token.json"
+
+    print("\n" + "=" * 55)
+    print("YouTube Shorts -- Authentication Setup")
+    print("=" * 55)
+
+    if not client_secret_path.exists():
+        print(f"\n❌ ERROR: Could not find client secrets file at:")
+        print(f"   {client_secret_path.absolute()}")
+        print("\nPlease download it from Google Cloud Console and place it there.")
+        return
+
+    # If a valid token already exists, we're done
+    creds = None
+    if token_path.exists():
+        creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
+
+    if creds and creds.valid:
+        print("\n✅ You are already authenticated! Token is valid.")
+        print(f"   Token file: {token_path.absolute()}")
+        return
+
+    # Refresh if expired
+    if creds and creds.expired and creds.refresh_token:
+        print("\n🔄 Token expired — refreshing...")
+        creds.refresh(Request())
+    else:
+        # Full OAuth flow — opens the browser
+        print("\nI am about to open a browser window.")
+        print("Please sign in with the Google account that OWNS your YouTube channel.")
+        print("After signing in and granting permission, come back to this terminal.\n")
+        input(">>> PRESS ENTER TO OPEN THE BROWSER <<<")
+
+        flow = InstalledAppFlow.from_client_secrets_file(
+            str(client_secret_path), SCOPES
+        )
+        creds = flow.run_local_server(port=0)
+
+    # Save the token
+    token_path.write_text(creds.to_json())
+    print(f"\n✅ Success! Authentication token saved to:")
+    print(f"   {token_path.absolute()}")
+    print("\nThe bot will use this token to upload YouTube Shorts automatically.")
+    print("You should NOT need to run this script again unless you revoke access.")
+
+
+if __name__ == "__main__":
+    setup_youtube()
