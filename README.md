@@ -1,134 +1,257 @@
 # Tech Content Agent V1
 
-AI-assisted content production agent for a robotics/mechatronics/technology-focused personal brand.
+AI-assisted short-form video content production agent controlled through **Telegram**.  
+Send a link from YouTube, TikTok, Instagram, Facebook, or LinkedIn (or upload a video directly), refine the script and voiceover interactively, render a captioned video with FFmpeg, and publish to **YouTube Shorts** or **TikTok** only after your explicit approval.
 
-## System Overview
+---
 
-A **human-in-the-loop, local-first, provenance-aware** content production pipeline that:
+## Key Features
 
-1. Accepts source URLs (Facebook, Instagram, LinkedIn, TikTok) via **Telegram**
-2. Extracts source metadata and context
-3. Generates factual summaries and short-form video scripts using a **local LLM** (Ollama)
-4. Enables iterative revision through natural-language conversation
-5. Renders **9:16 short-form videos** with narration, captions, and attribution (FFmpeg + Edge TTS)
-6. Runs automated quality gates
-7. Publishes to YouTube Shorts and LinkedIn after explicit user approval
+- **Telegram-first workflow** — Control the entire pipeline from chat with inline approval buttons.
+- **Multi-platform ingestion** — Extracts metadata and media via `yt-dlp` from Facebook, Instagram, LinkedIn, TikTok, and YouTube, with a manual video/caption upload fallback when a platform blocks scraping.
+- **Duration-aware Editorial Agent (V2)** — Generates structured stories and word-timed scripts tailored to the source video's length using any OpenAI-compatible LLM endpoint (**Groq Cloud**, **Local Ollama**, or **OpenAI**), with natural-language revision and rate-limit fallback support.
+- **Interactive TTS Narration** — Synthesizes voiceovers via `edge-tts` with live voice switching directly inside Telegram (`Steffan`, `Christopher`, `Michelle`, `Ryan`, `Sonia`, `William`).
+- **FFmpeg Rendering** — Mixes narration with ducked original audio, burns in dynamic captions using `brand/font.ttf`, and preserves landscape/portrait framing cleanly.
+- **Human-in-the-loop Publishing** — Generates platform-specific titles/descriptions/captions and uploads to **YouTube Shorts** and **TikTok** (Inbox/Draft API) only after explicit approval.
+- **SQLite Provenance Tracking** — Tracks every job, state transition, revision, and asset locally in `data/db/tech_content_agent.db`.
 
-**Nothing is published without explicit final approval.**
+---
 
 ## Architecture
 
+```text
+Telegram Bot ──▶ Source Adapters (yt-dlp / Manual Upload)
+      │
+      ▼
+Editorial Agent (LLM: Groq / Ollama / OpenAI) ──▶ [Approve / Revise Script]
+      │
+      ▼
+Edge TTS Narration ──▶ [Approve Audio / Revise / Change Voice]
+      │
+      ▼
+Media Planner + FFmpeg Renderer ──▶ [Approve Video]
+      │
+      ▼
+Platform Caption Agent ──▶ [Approve & Post] ──▶ YouTube Shorts / TikTok
 ```
-USER → Telegram Bot → Source Adapters → Source Understanding (LLM)
-    → Editorial Agent → [USER APPROVAL #1] → Media Planner
-    → Media Renderer (FFmpeg) → Review Engine → [USER APPROVAL #2]
-    → Publishers (YouTube, LinkedIn) → Provenance DB
-```
 
-## Tech Stack
+---
 
-| Component | Technology |
-|---|---|
-| Language | Python 3.12 |
-| LLM | Ollama + Phi-4-mini (local) |
-| TTS | Edge TTS (free) |
-| Video | FFmpeg |
-| Interface | Telegram Bot |
-| Database | SQLite |
-| Container | Docker + Docker Compose |
-
-## Quick Start
+## Pack-and-Go Setup (New PC)
 
 ### Prerequisites
-- Docker + Docker Compose
-- NVIDIA GPU drivers + NVIDIA Container Toolkit (for Ollama GPU acceleration)
-- Telegram Bot token (from [@BotFather](https://t.me/BotFather))
 
-### Setup
+1. **Git**
+2. **Python 3.12+** (for local runs) — *or* **Docker + Docker Compose**
+3. **FFmpeg & FFprobe** installed and available in `PATH` (automatically included if using Docker):
+   - **Windows:** `winget install Gyan.FFmpeg` (then restart your terminal)
+   - **macOS:** `brew install ffmpeg`
+   - **Ubuntu/Debian:** `sudo apt update && sudo apt install -y ffmpeg`
+4. **Telegram Bot Token & User ID:**
+   - Create a bot via [@BotFather](https://t.me/BotFather) to get `TELEGRAM_BOT_TOKEN`.
+   - Get your numeric Telegram user ID via [@userinfobot](https://t.me/userinfobot) for `AUTHORIZED_USER_IDS`.
+5. **LLM Provider** (pick one):
+   - **Groq Cloud (fastest setup, no GPU needed):** Free API key from [console.groq.com](https://console.groq.com).
+   - **Local Ollama:** Install [Ollama](https://ollama.com) and run `ollama pull phi4-mini` (or use the Docker Compose `ollama` service).
 
-1. **Clone and configure:**
+---
+
+### Option A: One-Command Local Run (Recommended)
+
+1. **Clone the repository:**
    ```bash
-   git clone <your-repo-url>
+   git clone https://github.com/bimsara0608/tech_content_agent.git
+   cd tech_content_agent
+   ```
+
+2. **Create and edit `.env`:**
+   ```bash
+   cp .env.example .env
+   ```
+   Open `.env` and fill in at minimum:
+   - `TELEGRAM_BOT_TOKEN`
+   - `AUTHORIZED_USER_IDS`
+   - `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` (configured for Groq by default, or switch to `http://localhost:11434/v1` for local Ollama)
+
+3. **Run the launcher:**
+   - **Windows (PowerShell):**
+     ```powershell
+     .\start.ps1
+     ```
+     *(Or double-click `start.bat`)*
+   - **Linux / macOS:**
+     ```bash
+     chmod +x start.sh
+     ./start.sh
+     ```
+
+   The launcher automatically creates `.venv`, installs all Python dependencies (`pip install -e .`), initializes the SQLite database on first run, and starts the Telegram bot.
+
+> **Manual Python alternative** (if you prefer running steps yourself):
+> ```bash
+> python -m venv .venv
+> .venv\Scripts\activate      # Linux/macOS: source .venv/bin/activate
+> pip install -e .
+> python -m src.cli init-db
+> python -m src.cli verify
+> python -m src.cli run
+> ```
+
+---
+
+### Option B: Docker Compose
+
+1. **Clone and configure `.env`:**
+   ```bash
+   git clone https://github.com/bimsara0608/tech_content_agent.git
    cd tech_content_agent
    cp .env.example .env
-   # Edit .env with your Telegram bot token and user ID
+   # Edit .env with your Telegram & LLM credentials
    ```
+   > If using the bundled `ollama` container instead of Groq, set `LLM_BASE_URL=http://ollama:11434/v1`, `LLM_API_KEY=ollama`, and `LLM_MODEL=phi4-mini` in `.env`. (Note: the `ollama` service in `docker-compose.yml` reserves an NVIDIA GPU; remove the `deploy.resources` block if running CPU-only or using Groq.)
 
-2. **Start with Docker:**
+2. **Build and start:**
    ```bash
-   docker compose up -d
+   docker compose up -d --build
    ```
 
-3. **Pull the LLM model:**
+3. *(If using local Ollama container)* **Pull the model:**
    ```bash
    docker exec tech-content-ollama ollama pull phi4-mini
    ```
 
-4. **Verify setup:**
+4. **Check logs / verify:**
    ```bash
+   docker compose logs -f app
    docker exec tech-content-agent python -m src.cli verify
    ```
 
-### Local Development (without Docker)
+---
 
-1. **Create virtual environment:**
-   ```bash
-   python -m venv .venv
-   .venv\Scripts\activate  # Windows
-   pip install -e ".[dev]"
-   ```
+## Optional: Publishing & Platform Auth Setup
 
-2. **Initialize database:**
-   ```bash
-   python -m src.cli init-db
-   ```
+Credentials and OAuth tokens are **never stored in Git**. On a new PC, run these one-time setup scripts only for the platforms you want to publish to:
 
-3. **Run verification:**
+### 1. YouTube Shorts (`python -m src.setup_youtube`)
+1. Create OAuth 2.0 Desktop credentials in Google Cloud Console (enable **YouTube Data API v3**).
+2. Download the JSON file and save it as `config/youtube_client_secret.json`.
+3. Run:
    ```bash
-   python -m src.cli verify
+   python -m src.setup_youtube
    ```
+4. Sign in via the browser window. This generates `config/youtube_token.json` (auto-refreshed on future uploads).
+
+### 2. TikTok (`python -m src.setup_tiktok`)
+1. Create an app in the TikTok Developer Portal with scopes `video.upload,video.publish,user.info.basic` and redirect URI `https://example.com/callback`.
+2. Save your credentials to `config/tiktok_client_secret.json`:
+   ```json
+   {
+     "client_key": "YOUR_CLIENT_KEY",
+     "client_secret": "YOUR_CLIENT_SECRET"
+   }
+   ```
+3. Run:
+   ```bash
+   python -m src.setup_tiktok
+   ```
+4. Authorize in the browser, copy the redirected URL containing `?code=...`, and paste it back into the terminal to save `config/tiktok_token.json`.
+
+### 3. LinkedIn Session (`python -m src.setup_linkedin`) *(Optional)*
+If you want to capture an authenticated Playwright browser state for LinkedIn downloads:
+```bash
+playwright install chromium
+python -m src.setup_linkedin
+```
+This saves session cookies to `data/linkedin_state.json`.
+
+---
+
+## How to Use the Bot (Telegram Workflow)
+
+1. **Start the bot** on your PC (`.\start.ps1`, `./start.sh`, or `docker compose up -d`).
+2. Open your bot in Telegram and send `/start`.
+3. **Send a video URL** from YouTube, TikTok, Instagram, Facebook, or LinkedIn.
+   - If a site blocks automated extraction, the bot enters **Manual Fallback** mode — reply with the caption text and upload the video file directly in Telegram.
+4. **Provide your angle/insights** when prompted (e.g., *"focus on the actuator design"*), or type `skip` to auto-generate.
+5. **Review the Script** — Click **✅ Approve** or **✏️ Revise** (and send revision instructions in chat).
+6. **Review the Voiceover** — Listen to the generated MP3, then click **✅ Approve Audio**, **✏️ Revise Audio**, or **🗣️ Change Voice**.
+7. **Review the Rendered Video** — Watch the final FFmpeg render and click **✅ Approve Video**.
+8. **Publish** — Choose **🩳 YT Shorts** or **🎵 TikTok**, review/revise the generated platform caption, and click **✅ Approve & Post**.
+
+### Telegram Bot Commands
+
+| Command | Description |
+|---|---|
+| `/start` | Verify authorization and display welcome message |
+| `/status` | Show the latest job ID, source platform, and current state |
+| `/history` | List the last 5 jobs and their states |
+| `/cancel` | Cancel an active manual-fallback input flow |
+
+---
+
+## CLI Reference
+
+Once installed (`pip install -e .`), you can run commands via `tca` or `python -m src.cli`:
+
+```bash
+python -m src.cli run       # Start the Telegram bot
+python -m src.cli verify    # Check config, directories, SQLite DB, FFmpeg, and Ollama
+python -m src.cli init-db   # Initialize or verify the SQLite database schema
+python -m src.cli version   # Print version, Python runtime, and project root
+```
+
+---
+
+## Configuration & Customization
+
+- **`config/settings.yaml`** — Persona prompt (`editorial.persona`), tone, word limits, default TTS voice, video dimensions/encoding, brand colors, and publishing defaults.
+- **`brand/font.ttf`** — Font used by FFmpeg `drawtext` for burned-in video captions (included in repo).
+- **`.env`** — Secrets, API keys, Telegram bot token, authorized user IDs, and LLM endpoint overrides.
+
+---
 
 ## Project Structure
 
-```
+```text
 tech_content_agent/
-├── config/settings.yaml     # Application configuration
+├── brand/
+│   └── font.ttf                 # Caption font used by FFmpeg
+├── config/
+│   └── settings.yaml            # Non-secret app & editorial configuration
+├── data/                        # Runtime DB, downloaded assets, rendered videos (gitignored)
 ├── src/
-│   ├── config.py            # Configuration loader
-│   ├── logger.py            # Structured logging
-│   ├── cli.py               # CLI entry point
-│   ├── database/models.py   # SQLite schema (8 tables)
-│   ├── state/machine.py     # Job state machine
-│   ├── adapters/            # Source platform adapters (Stage 2)
-│   ├── agents/              # LLM agents (Stage 3)
-│   ├── media/               # Video rendering (Stage 4)
-│   ├── review/              # QA gates (Stage 5)
-│   ├── publishers/          # Platform publishers (Stage 6)
-│   └── telegram_bot/        # Telegram interface (Stage 2)
-├── data/                    # Runtime data (gitignored)
-├── brand/                   # Brand assets
-├── tests/                   # Test suite
-├── Dockerfile
-├── docker-compose.yml
-└── pyproject.toml
+│   ├── adapters/                # Platform URL extraction (yt-dlp)
+│   ├── agents/                  # LLM client, editorial V2 agent, platform caption agents
+│   ├── database/                # SQLite schema & initialization
+│   ├── media/                   # Asset downloader, Edge TTS, media planner, FFmpeg renderer
+│   ├── publishers/              # YouTube Shorts & TikTok uploaders
+│   ├── state/                   # Job state machine
+│   ├── telegram_bot/            # Bot polling, command/message/callback handlers, job manager
+│   ├── cli.py                   # CLI entry point (tca)
+│   ├── config.py                # YAML + .env settings loader
+│   ├── setup_youtube.py         # One-time YouTube OAuth setup
+│   ├── setup_tiktok.py          # One-time TikTok OAuth setup
+│   └── setup_linkedin.py        # Optional LinkedIn Playwright session setup
+├── tests/                       # Unit & editorial V2 test suite
+├── .env.example                 # Environment variable template
+├── .dockerignore                # Excludes secrets/venv/runtime data from Docker builds
+├── Dockerfile                   # Python 3.12 + FFmpeg container image
+├── docker-compose.yml           # App + optional GPU Ollama sidecar
+├── pyproject.toml               # Package metadata & dependencies
+├── start.ps1 / start.bat        # Windows one-command pack-and-go launcher
+└── start.sh                     # Linux/macOS one-command pack-and-go launcher
 ```
 
-## Development Stages
+---
 
-| Stage | Description | Status |
-|---|---|---|
-| 1 | Foundation & Infrastructure | 🟡 In Progress |
-| 2 | Telegram Bot + Source Ingestion | ⬜ Not Started |
-| 3 | LLM + Editorial Agent | ⬜ Not Started |
-| 4 | Video Rendering Pipeline | ⬜ Not Started |
-| 5 | Review Engine + Approval | ⬜ Not Started |
-| 6 | Publishing (YouTube + LinkedIn) | ⬜ Not Started |
-| 7 | Polish & Testing | ⬜ Not Started |
+## Troubleshooting
 
-## License
+- **FFmpeg not found:** Ensure `ffmpeg` and `ffprobe` are in your system `PATH` (`ffmpeg -version`). On Windows, run `winget install Gyan.FFmpeg` and open a new terminal.
+- **Extraction fails for a link:** Social platforms update anti-bot protections frequently. Update `yt-dlp` inside `.venv` (`pip install -U yt-dlp`) or use the bot's built-in manual fallback by sending the caption + video directly in Telegram.
+- **Secrets safety:** Never commit `.env`, `config/*_secret.json`, `config/*_token.json`, `data/*.db`, or `data/linkedin_state.json`. All of these are already excluded in `.gitignore`. When moving to a new PC, either copy those files securely offline or re-run `.env` / `setup_*.py`.
 
-Private project — All rights reserved.
+---
 
 ## Author
 
-**Bimsara Gunawardana** — Mechatronics/Instrumentation Engineer
+**Bimsara Gunawardana** — Mechatronics / Instrumentation Engineer

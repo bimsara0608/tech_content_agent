@@ -29,10 +29,8 @@ services:
       - ./data:/app/data
       # Brand assets
       - ./brand:/app/brand
-      # Mount config for easy editing
+      # Mount config (settings.yaml, OAuth client secrets & tokens)
       - ./config:/app/config
-      # OAuth credentials (mounted, not copied into image)
-      - ./client_secrets.json:/app/client_secrets.json:ro
     
     depends_on:
       ollama:

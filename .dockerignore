@@ -1,0 +1,31 @@
+# Git & Python artifacts
+.git/
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Secrets & local runtime data (mounted via volumes in docker-compose)
+.env
+*.env.local
+config/*_secret.json
+config/*_token.json
+client_secrets.json
+*.pickle
+data/db/*.db*
+data/assets/*
+data/renders/*
+data/logs/*
+data/linkedin_state.json
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
