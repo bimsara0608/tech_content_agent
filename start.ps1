@@ -2,7 +2,7 @@ $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
 Write-Host "==========================================" -ForegroundColor Cyan
-Write-Host "  Tech Content Agent — Pack & Go Launcher " -ForegroundColor Cyan
+Write-Host "  Tech Content Agent - Pack & Go Launcher " -ForegroundColor Cyan
 Write-Host "==========================================" -ForegroundColor Cyan
 
 # 1. Ensure virtual environment exists
