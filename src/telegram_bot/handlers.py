@@ -890,7 +890,13 @@ async def process_platform_publish(chat_id: int, context: ContextTypes.DEFAULT_T
             from src.publishers.tiktok_publisher import TiktokPublisher
             publisher = TiktokPublisher(settings)
             url = await publisher.publish(video_path, caption)
-            success_msg = f"✅ **Posted to TikTok!**\n🔗 [View Video]({url})"
+            safe_caption = html.escape(str(caption or ""))
+            success_msg = (
+                f"✅ <b>Sent to TikTok Inbox!</b>\n"
+                f"Open the <b>TikTok mobile app → Inbox → System notifications</b> to finish posting.\n\n"
+                f"<b>Tap to copy caption</b> <i>(TikTok Inbox API does not attach captions automatically)</i>:\n"
+                f"<pre>{safe_caption}</pre>"
+            )
         elif platform == "linkedin":
             from src.publishers.linkedin_publisher import LinkedinPublisher
             publisher = LinkedinPublisher(settings)
@@ -903,7 +909,7 @@ async def process_platform_publish(chat_id: int, context: ContextTypes.DEFAULT_T
             chat_id=chat_id, 
             message_id=message_id_to_edit, 
             text=success_msg,
-            parse_mode="Markdown"
+            parse_mode="HTML" if platform == "tiktok" else "Markdown"
         )
         
         # Loop back to platform selection
@@ -946,6 +952,17 @@ async def process_caption_revision(
             revised_caption = await agent.revise_caption(current_caption, instructions)
             context.user_data[f"caption_{platform}_{job_id}"] = revised_caption
             caption_text = f"🩳 **YouTube Shorts Caption (Revised)**\n─────────────────────────────\n**Title:** {revised_caption.title}\n\n**Description:**\n{revised_caption.description}"
+        elif platform == "tiktok":
+            from src.agents.editorial import EditorialAgent
+            from src.agents.llm_client import LLMClient
+            from src.agents.publishers.tiktok import TiktokCaptionAgent
+
+            editorial = EditorialAgent(settings)
+            spec, *_ = await editorial._get_story_spec_full(job_id)
+            agent = TiktokCaptionAgent(LLMClient(settings))
+            revised_caption = await agent.revise_caption(spec, current_caption, instructions)
+            context.user_data[f"caption_{platform}_{job_id}"] = revised_caption
+            caption_text = f"🎵 **TikTok Caption (Revised)**\n─────────────────────────────\n{revised_caption}"
         elif platform == "linkedin":
             from src.agents.publishers.linkedin import LinkedinCaptionAgent
             agent = LinkedinCaptionAgent(settings)
