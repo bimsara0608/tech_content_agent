@@ -780,12 +780,14 @@ async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFA
         elif platform == "linkedin":
             from src.agents.publishers.linkedin import LinkedinCaptionAgent
             import aiosqlite
+            import json
 
-            source_platform = source_author = source_url = None
+            source_platform = source_author = source_url = source_caption = source_title = None
             async with aiosqlite.connect(settings.paths.db_file) as db:
                 db.row_factory = aiosqlite.Row
                 cur = await db.execute(
-                    "SELECT source_platform, source_author, source_url FROM content_jobs WHERE id = ?",
+                    "SELECT source_platform, source_author, source_url, source_caption, source_metadata "
+                    "FROM content_jobs WHERE id = ?",
                     (job_id,),
                 )
                 row = await cur.fetchone()
@@ -793,6 +795,12 @@ async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFA
                     source_platform = row["source_platform"]
                     source_author = row["source_author"]
                     source_url = row["source_url"]
+                    source_caption = row["source_caption"]
+                    try:
+                        meta = json.loads(row["source_metadata"] or "{}")
+                        source_title = meta.get("title")
+                    except Exception:
+                        source_title = None
 
             agent = LinkedinCaptionAgent(settings)
             caption = await agent.generate_caption(
@@ -800,6 +808,8 @@ async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFA
                 source_platform=source_platform,
                 source_author=source_author,
                 source_url=source_url,
+                source_caption=source_caption,
+                source_title=source_title,
             )
             context.user_data[f"caption_{platform}_{job_id}"] = caption
 
