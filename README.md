@@ -248,6 +248,7 @@ tech_content_agent/
 
 - **FFmpeg not found:** Ensure `ffmpeg` and `ffprobe` are in your system `PATH` (`ffmpeg -version`). On Windows, run `winget install Gyan.FFmpeg` and open a new terminal.
 - **Extraction fails for a link:** Social platforms update anti-bot protections frequently. Update `yt-dlp` inside `.venv` (`pip install -U yt-dlp`) or use the bot's built-in manual fallback by sending the caption + video directly in Telegram.
+- **TTS fails with HTTP 403:** Microsoft updates Edge ReadAloud tokens periodically. Upgrade `edge-tts` inside `.venv` (`pip install -U edge-tts`).
 - **Secrets safety:** Never commit `.env`, `config/*_secret.json`, `config/*_token.json`, `data/*.db`, or `data/linkedin_state.json`. All of these are already excluded in `.gitignore`. When moving to a new PC, either copy those files securely offline or re-run `.env` / `setup_*.py`.
 
 ---
