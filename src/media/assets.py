@@ -9,6 +9,7 @@ Responsible for downloading the background video from either:
 from __future__ import annotations
 
 import os
+import sys
 import json
 import httpx
 import aiosqlite
@@ -95,7 +96,7 @@ class AssetManager:
                 logger.info(f"Downloading video via yt-dlp from original source URL: {source_url}")
                 import asyncio
                 cmd = [
-                    "yt-dlp",
+                    sys.executable, "-m", "yt_dlp",
                     "-f", "b", # best video/audio format
                     "-o", str(output_path),
                     "--no-playlist",

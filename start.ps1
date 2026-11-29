@@ -14,6 +14,7 @@ if (-not (Test-Path ".venv\Scripts\python.exe")) {
 }
 
 $Py = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+$env:PATH = (Join-Path $PSScriptRoot ".venv\Scripts") + ";" + $env:PATH
 
 # 2. Install package dependencies if needed
 $InstalledMarker = Join-Path $PSScriptRoot ".venv\.tca_installed"

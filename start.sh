@@ -16,6 +16,7 @@ else
 fi
 
 PY="./.venv/bin/python"
+export PATH="$PWD/.venv/bin:$PATH"
 
 # 2. Install package dependencies if needed
 if [ ! -f ".venv/.tca_installed" ]; then
