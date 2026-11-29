@@ -161,7 +161,7 @@ Credentials and OAuth tokens are **never stored in Git**. On a new PC, run these
 2. Under the **Products** tab, enable:
    - **Share on LinkedIn** (`w_member_social`)
    - **Sign In with LinkedIn using OpenID Connect** (`openid`, `profile`)
-3. Under the **Auth** tab, add `http://localhost:8080/callback` under **Authorized redirect URLs**.
+3. Under the **Auth** tab, add `http://localhost:8765/callback` under **Authorized redirect URLs**.
 4. Either put `LINKEDIN_CLIENT_ID` and `LINKEDIN_CLIENT_SECRET` in `.env` (or enter them when prompted) and run:
    ```bash
    python -m src.setup_linkedin

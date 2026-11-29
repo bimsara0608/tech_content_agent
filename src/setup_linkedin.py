@@ -5,7 +5,7 @@ Run this ONCE to authorize posting to your personal LinkedIn profile.
 Requires a LinkedIn Developer app with:
   - "Share on LinkedIn" (w_member_social)
   - "Sign In with LinkedIn using OpenID Connect" (openid, profile)
-  - Authorized redirect URL: http://localhost:8080/callback
+  - Authorized redirect URL: http://localhost:8765/callback
 
 Usage:
     python -m src.setup_linkedin
@@ -25,7 +25,7 @@ import requests
 
 from src.config import get_settings
 
-DEFAULT_REDIRECT_URI = "http://localhost:8080/callback"
+DEFAULT_REDIRECT_URI = "http://localhost:8765/callback"
 SCOPES = "openid profile w_member_social"
 
 
@@ -80,7 +80,7 @@ def _load_or_prompt_client_creds(config_dir: Path) -> tuple[str, str, str]:
         cid = data.get("client_id", "")
         csec = data.get("client_secret", "")
         ruri = data.get("redirect_uri") or DEFAULT_REDIRECT_URI
-        if cid and csec:
+        if cid and csec and not cid.startswith("PASTE_") and not csec.startswith("PASTE_"):
             return cid, csec, ruri
 
     if (
@@ -152,18 +152,42 @@ def setup_linkedin():
     print("I am about to open your browser to sign in with your personal LinkedIn account.\n")
     input(">>> PRESS ENTER TO OPEN THE BROWSER <<<")
 
-    server = HTTPServer((host, port), _OAuthCallbackHandler)
-    webbrowser.open(auth_url)
-    print(f"Waiting for LinkedIn callback on {redirect_uri} ...")
-    print(f"(If the browser didn't open, visit:\n{auth_url}\n)")
+    try:
+        server = HTTPServer((host, port), _OAuthCallbackHandler)
+    except OSError as e:
+        print(f"⚠️ Port {port} is busy ({e}). Using manual URL paste fallback.")
+        print(
+            f"   (Tip: switch redirect_uri to http://localhost:8765/callback in LinkedIn & "
+            f"config/linkedin_client_secret.json for automatic capture.)\n"
+        )
+        webbrowser.open(auth_url)
+        print(f"If the browser didn't open, visit:\n{auth_url}\n")
+        redirected_url = input("🔗 After authorizing, paste the full redirected URL from your browser's address bar:\n> ").strip()
+        parsed_cb = urllib.parse.urlparse(redirected_url)
+        params = urllib.parse.parse_qs(parsed_cb.query)
+        if params.get("state", [None])[0] != state:
+            print("\n❌ Authorization failed: state mismatch.")
+            return
+        if "error" in params:
+            desc = params.get("error_description", params["error"])[0]
+            print(f"\n❌ LinkedIn authorization failed: {desc}")
+            return
+        _OAuthCallbackHandler.auth_code = params.get("code", [None])[0]
+        if not _OAuthCallbackHandler.auth_code:
+            print("\n❌ Could not find 'code' parameter in the pasted URL.")
+            return
+    else:
+        webbrowser.open(auth_url)
+        print(f"Waiting for LinkedIn callback on {redirect_uri} ...")
+        print(f"(If the browser didn't open, visit:\n{auth_url}\n)")
 
-    while _OAuthCallbackHandler.auth_code is None and _OAuthCallbackHandler.auth_error is None:
-        server.handle_request()
-    server.server_close()
+        while _OAuthCallbackHandler.auth_code is None and _OAuthCallbackHandler.auth_error is None:
+            server.handle_request()
+        server.server_close()
 
-    if _OAuthCallbackHandler.auth_error:
-        print(f"\n❌ Authorization failed: {_OAuthCallbackHandler.auth_error}")
-        return
+        if _OAuthCallbackHandler.auth_error:
+            print(f"\n❌ Authorization failed: {_OAuthCallbackHandler.auth_error}")
+            return
 
     print("\n🔄 Exchanging authorization code for access token...")
     token_resp = requests.post(
