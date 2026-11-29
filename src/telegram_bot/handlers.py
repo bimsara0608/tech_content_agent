@@ -777,6 +777,17 @@ async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFA
             context.user_data[f"caption_{platform}_{job_id}"] = caption
             
             caption_text = f"🎵 **TikTok Caption**\n─────────────────────────────\n{caption}"
+        elif platform == "linkedin":
+            from src.agents.publishers.linkedin import LinkedinCaptionAgent
+            agent = LinkedinCaptionAgent(settings)
+            caption = await agent.generate_caption(spec)
+            context.user_data[f"caption_{platform}_{job_id}"] = caption
+
+            caption_text = (
+                f"📎 <b>LinkedIn Post</b>\n─────────────────────────────\n"
+                f"<b>Video Title:</b> {html.escape(caption.title)}\n\n"
+                f"{html.escape(caption.commentary)}"
+            )
         else:
             await context.bot.edit_message_text(
                 chat_id=chat_id, message_id=message_id_to_edit, text=f"⚠️ Platform {platform} not fully implemented yet."
@@ -796,11 +807,12 @@ async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFA
             ]
         ]
         
+        parse_mode = "HTML" if platform == "linkedin" else "Markdown"
         await context.bot.edit_message_text(
             chat_id=chat_id, 
             message_id=message_id_to_edit,
             text=caption_text,
-            parse_mode="Markdown",
+            parse_mode=parse_mode,
             reply_markup=InlineKeyboardMarkup(keyboard)
         )
         
@@ -849,6 +861,11 @@ async def process_platform_publish(chat_id: int, context: ContextTypes.DEFAULT_T
             publisher = TiktokPublisher(settings)
             url = await publisher.publish(video_path, caption)
             success_msg = f"✅ **Posted to TikTok!**\n🔗 [View Video]({url})"
+        elif platform == "linkedin":
+            from src.publishers.linkedin_publisher import LinkedinPublisher
+            publisher = LinkedinPublisher(settings)
+            url = await publisher.publish(video_path, caption)
+            success_msg = f"✅ **Posted to LinkedIn!**\n🔗 [View Post]({url})"
         else:
             success_msg = f"⚠️ Platform {platform} upload not implemented."
             
@@ -899,6 +916,16 @@ async def process_caption_revision(
             revised_caption = await agent.revise_caption(current_caption, instructions)
             context.user_data[f"caption_{platform}_{job_id}"] = revised_caption
             caption_text = f"🩳 **YouTube Shorts Caption (Revised)**\n─────────────────────────────\n**Title:** {revised_caption.title}\n\n**Description:**\n{revised_caption.description}"
+        elif platform == "linkedin":
+            from src.agents.publishers.linkedin import LinkedinCaptionAgent
+            agent = LinkedinCaptionAgent(settings)
+            revised_caption = await agent.revise_caption(current_caption, instructions)
+            context.user_data[f"caption_{platform}_{job_id}"] = revised_caption
+            caption_text = (
+                f"📎 <b>LinkedIn Post (Revised)</b>\n─────────────────────────────\n"
+                f"<b>Video Title:</b> {html.escape(revised_caption.title)}\n\n"
+                f"{html.escape(revised_caption.commentary)}"
+            )
         else:
             raise NotImplementedError(f"Caption revision for {platform} not implemented.")
             
@@ -912,9 +939,10 @@ async def process_caption_revision(
             ]
         ]
         
+        parse_mode = "HTML" if platform == "linkedin" else "Markdown"
         await status_msg.edit_text(
             caption_text,
-            parse_mode="Markdown",
+            parse_mode=parse_mode,
             reply_markup=InlineKeyboardMarkup(keyboard)
         )
         

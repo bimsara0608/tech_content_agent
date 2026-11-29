@@ -12,7 +12,7 @@ Send a link from YouTube, TikTok, Instagram, Facebook, or LinkedIn (or upload a 
 - **Duration-aware Editorial Agent (V2)** — Generates structured stories and word-timed scripts tailored to the source video's length using any OpenAI-compatible LLM endpoint (**Groq Cloud**, **Local Ollama**, or **OpenAI**), with natural-language revision and rate-limit fallback support.
 - **Interactive TTS Narration** — Synthesizes voiceovers via `edge-tts` with live voice switching directly inside Telegram (`Steffan`, `Christopher`, `Michelle`, `Ryan`, `Sonia`, `William`).
 - **FFmpeg Rendering** — Mixes narration with ducked original audio, burns in dynamic captions using `brand/font.ttf`, and preserves landscape/portrait framing cleanly.
-- **Human-in-the-loop Publishing** — Generates platform-specific titles/descriptions/captions and uploads to **YouTube Shorts** and **TikTok** (Inbox/Draft API) only after explicit approval.
+- **Human-in-the-loop Publishing** — Generates platform-specific titles/descriptions/captions and uploads to **YouTube Shorts**, **TikTok** (Inbox/Draft API), and **LinkedIn** (personal feed via REST Videos & Posts API) only after explicit approval.
 - **SQLite Provenance Tracking** — Tracks every job, state transition, revision, and asset locally in `data/db/tech_content_agent.db`.
 
 ---
@@ -156,13 +156,17 @@ Credentials and OAuth tokens are **never stored in Git**. On a new PC, run these
    ```
 4. Authorize in the browser, copy the redirected URL containing `?code=...`, and paste it back into the terminal to save `config/tiktok_token.json`.
 
-### 3. LinkedIn Session (`python -m src.setup_linkedin`) *(Optional)*
-If you want to capture an authenticated Playwright browser state for LinkedIn downloads:
-```bash
-playwright install chromium
-python -m src.setup_linkedin
-```
-This saves session cookies to `data/linkedin_state.json`.
+### 3. LinkedIn Personal Profile (`python -m src.setup_linkedin`)
+1. Create an app in the [LinkedIn Developer Portal](https://www.linkedin.com/developers/apps) (LinkedIn requires linking a Company Page as app owner even when posting to your personal profile).
+2. Under the **Products** tab, enable:
+   - **Share on LinkedIn** (`w_member_social`)
+   - **Sign In with LinkedIn using OpenID Connect** (`openid`, `profile`)
+3. Under the **Auth** tab, add `http://localhost:8080/callback` under **Authorized redirect URLs**.
+4. Either put `LINKEDIN_CLIENT_ID` and `LINKEDIN_CLIENT_SECRET` in `.env` (or enter them when prompted) and run:
+   ```bash
+   python -m src.setup_linkedin
+   ```
+5. Sign in with your personal LinkedIn account in the browser. This saves your access token and personal `urn:li:person:...` URN to `config/linkedin_token.json`.
 
 ---
 
@@ -176,7 +180,7 @@ This saves session cookies to `data/linkedin_state.json`.
 5. **Review the Script** — Click **✅ Approve** or **✏️ Revise** (and send revision instructions in chat).
 6. **Review the Voiceover** — Listen to the generated MP3, then click **✅ Approve Audio**, **✏️ Revise Audio**, or **🗣️ Change Voice**.
 7. **Review the Rendered Video** — Watch the final FFmpeg render and click **✅ Approve Video**.
-8. **Publish** — Choose **🩳 YT Shorts** or **🎵 TikTok**, review/revise the generated platform caption, and click **✅ Approve & Post**.
+8. **Publish** — Choose **🩳 YT Shorts**, **🎵 TikTok**, or **📎 LinkedIn**, review/revise the generated platform caption, and click **✅ Approve & Post**.
 
 ### Telegram Bot Commands
 
@@ -224,14 +228,14 @@ tech_content_agent/
 │   ├── agents/                  # LLM client, editorial V2 agent, platform caption agents
 │   ├── database/                # SQLite schema & initialization
 │   ├── media/                   # Asset downloader, Edge TTS, media planner, FFmpeg renderer
-│   ├── publishers/              # YouTube Shorts & TikTok uploaders
+│   ├── publishers/              # YouTube Shorts, TikTok & LinkedIn uploaders
 │   ├── state/                   # Job state machine
 │   ├── telegram_bot/            # Bot polling, command/message/callback handlers, job manager
 │   ├── cli.py                   # CLI entry point (tca)
 │   ├── config.py                # YAML + .env settings loader
 │   ├── setup_youtube.py         # One-time YouTube OAuth setup
 │   ├── setup_tiktok.py          # One-time TikTok OAuth setup
-│   └── setup_linkedin.py        # Optional LinkedIn Playwright session setup
+│   └── setup_linkedin.py        # One-time LinkedIn personal-profile OAuth setup
 ├── tests/                       # Unit & editorial V2 test suite
 ├── .env.example                 # Environment variable template
 ├── .dockerignore                # Excludes secrets/venv/runtime data from Docker builds
