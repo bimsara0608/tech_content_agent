@@ -44,11 +44,16 @@ def setup_youtube():
         print(f"   Token file: {token_path.absolute()}")
         return
 
-    # Refresh if expired
+    # Refresh if expired; fall back to full OAuth if refresh token is revoked/expired
     if creds and creds.expired and creds.refresh_token:
         print("\n🔄 Token expired — refreshing...")
-        creds.refresh(Request())
-    else:
+        try:
+            creds.refresh(Request())
+        except Exception as e:
+            print(f"⚠️ Token refresh failed ({e}). Starting fresh browser authentication...")
+            creds = None
+
+    if not creds or not creds.valid:
         # Full OAuth flow — opens the browser
         print("\nI am about to open a browser window.")
         print("Please sign in with the Google account that OWNS your YouTube channel.")

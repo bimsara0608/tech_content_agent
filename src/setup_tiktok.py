@@ -10,6 +10,7 @@ Usage:
 """
 
 import json
+import time
 import urllib.parse
 import webbrowser
 import requests
@@ -111,7 +112,8 @@ def setup_tiktok():
         response = requests.post(token_url, headers=headers, data=data)
         response.raise_for_status()
         token_data = response.json()
-        
+        token_data["obtained_at"] = time.time()
+
         # Save the token
         with open(token_path, "w") as f:
             json.dump(token_data, f, indent=2)

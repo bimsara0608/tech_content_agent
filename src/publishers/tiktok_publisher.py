@@ -4,6 +4,7 @@ TikTok Publisher.
 
 import os
 import json
+import time
 import requests
 from pathlib import Path
 
@@ -19,22 +20,77 @@ class TiktokPublisher:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.config_dir = Path("config")
+        self.client_secret_path = self.config_dir / "tiktok_client_secret.json"
         self.token_path = self.config_dir / "tiktok_token.json"
-        
-    def _get_access_token(self) -> str:
-        """Loads the access token from the saved JSON file."""
+
+    def _load_token_data(self) -> dict:
         if not self.token_path.exists():
             raise FileNotFoundError("tiktok_token.json not found. Run setup_tiktok.py first.")
-            
         with open(self.token_path, "r") as f:
-            creds = json.load(f)
-            
+            return json.load(f)
+
+    def _refresh_access_token(self, refresh_token: str) -> str:
+        """Exchanges a TikTok refresh_token for a fresh access_token and saves it."""
+        if not self.client_secret_path.exists():
+            raise FileNotFoundError(
+                "tiktok_client_secret.json not found; cannot refresh TikTok access token."
+            )
+        with open(self.client_secret_path, "r") as f:
+            client_creds = json.load(f)
+
+        client_key = client_creds.get("client_key")
+        client_secret = client_creds.get("client_secret")
+        if not client_key or not client_secret:
+            raise ValueError("Invalid tiktok_client_secret.json: missing client_key or client_secret.")
+
+        logger.info("Refreshing expired TikTok OAuth access token...")
+        resp = requests.post(
+            "https://open.tiktokapis.com/v2/oauth/token/",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Cache-Control": "no-cache",
+            },
+            data={
+                "client_key": client_key,
+                "client_secret": client_secret,
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+            },
+            timeout=30,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Failed to refresh TikTok token: {resp.text}")
+
+        new_data = resp.json()
+        if "access_token" not in new_data:
+            raise RuntimeError(f"TikTok refresh did not return access_token: {new_data}")
+
+        new_data["obtained_at"] = time.time()
+        with open(self.token_path, "w") as f:
+            json.dump(new_data, f, indent=2)
+        logger.info("TikTok OAuth access token refreshed and saved.")
+        return new_data["access_token"]
+
+    def _get_access_token(self, force_refresh: bool = False) -> str:
+        """Loads the access token, refreshing proactively if expired."""
+        creds = self._load_token_data()
         access_token = creds.get("access_token")
+        refresh_token = creds.get("refresh_token")
+
+        obtained_at = creds.get("obtained_at")
+        expires_in = creds.get("expires_in", 86400)
+        is_expired = (
+            obtained_at is not None and (time.time() - float(obtained_at)) >= (float(expires_in) - 300)
+        )
+
+        if (force_refresh or is_expired) and refresh_token:
+            return self._refresh_access_token(refresh_token)
+
         if not access_token:
+            if refresh_token:
+                return self._refresh_access_token(refresh_token)
             raise ValueError("No access_token found in tiktok_token.json")
-            
-        # Note: A production implementation would check if the token is expired
-        # and use the refresh_token to get a new one. For now, we assume it's valid.
+
         return access_token
 
     async def publish(self, video_path: str, caption: str) -> str:
@@ -55,12 +111,6 @@ class TiktokPublisher:
         
         # 1. Initialize the upload (using inbox/draft mode - works without app audit)
         init_url = "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/"
-        
-        headers = {
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": "application/json; charset=UTF-8"
-        }
-        
         payload = {
             "source_info": {
                 "source": "FILE_UPLOAD",
@@ -69,8 +119,22 @@ class TiktokPublisher:
                 "total_chunk_count": 1
             }
         }
-        
-        response = requests.post(init_url, headers=headers, json=payload)
+
+        def _init_upload(token: str):
+            return requests.post(
+                init_url,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json; charset=UTF-8",
+                },
+                json=payload,
+                timeout=30,
+            )
+
+        response = _init_upload(access_token)
+        if not response.ok and "access_token_invalid" in response.text:
+            access_token = self._get_access_token(force_refresh=True)
+            response = _init_upload(access_token)
         
         if not response.ok:
             error_msg = f"Failed to initialize TikTok upload: {response.text}"
