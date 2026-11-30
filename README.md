@@ -9,7 +9,8 @@ Send a link from YouTube, TikTok, Instagram, Facebook, or LinkedIn (or upload a 
 
 - **Telegram-first workflow** — Control the entire pipeline from chat with inline approval buttons.
 - **Multi-platform ingestion** — Extracts metadata and media via `yt-dlp` from Facebook, Instagram, LinkedIn, TikTok, and YouTube, with a manual video/caption upload fallback when a platform blocks scraping.
-- **Duration-aware Editorial Agent (V2)** — Generates structured stories and word-timed scripts tailored to the source video's length using any OpenAI-compatible LLM endpoint (**Groq Cloud**, **Local Ollama**, or **OpenAI**), with natural-language revision and rate-limit fallback support.
+- **Live Web Research Grounding** — Automatically searches the web (`ddgs` zero-key search, or Gemini API Google Search Grounding when `GEMINI_API_KEY` is set) before drafting scripts to pull verified specs, manufacturer names, and capabilities.
+- **Duration-aware Editorial Agent (V2)** — Generates structured stories and word-timed scripts tailored to the source video's length using any OpenAI-compatible LLM endpoint (**Groq Cloud**, **Local Ollama**, **Gemini**, or **OpenAI**), with automatic JSON retries, model fallback, and natural-language revisions.
 - **Interactive TTS Narration** — Synthesizes voiceovers via `edge-tts` with live voice switching directly inside Telegram (`Steffan`, `Christopher`, `Michelle`, `Ryan`, `Sonia`, `William`).
 - **FFmpeg Rendering** — Mixes narration with ducked original audio, burns in dynamic captions using `brand/font.ttf`, and preserves landscape/portrait framing cleanly.
 - **Human-in-the-loop Publishing** — Generates platform-specific titles/descriptions/captions and uploads to **YouTube Shorts**, **TikTok** (Inbox/Draft API), and **LinkedIn** (personal feed via REST Videos & Posts API) only after explicit approval.

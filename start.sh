@@ -19,7 +19,7 @@ PY="./.venv/bin/python"
 export PATH="$PWD/.venv/bin:$PATH"
 
 # 2. Install package dependencies if needed
-if [ ! -f ".venv/.tca_installed" ]; then
+if [ ! -f ".venv/.tca_installed" ] || [ "pyproject.toml" -nt ".venv/.tca_installed" ]; then
     echo "[2/4] Installing dependencies (pip install -e .)..."
     "$PY" -m pip install --upgrade pip
     "$PY" -m pip install -e .

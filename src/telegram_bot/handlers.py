@@ -348,7 +348,7 @@ async def process_editorial_draft(
         context.user_data[f"source_media_{job_id}"] = (source_media_path, media_type)
         
         await status_msg.edit_text(
-            "🤖 **Editorial Agent is analyzing the source and writing a script...**",
+            "🔎 **Researching product details & drafting script...**",
             parse_mode="Markdown",
         )
         
@@ -403,7 +403,14 @@ async def process_editorial_draft(
         elif attr and attr.post_uploader:
             credit_line = f"\n📡 <b>Credit:</b> {html.escape(attr.post_uploader)} (curator)"
 
-        draft_text = f"📝 <b>DRAFT READY (Job: <code>{job_id[-8:]}</code>)</b>{timing_line}{credit_line}\n\n"
+        research_line = ""
+        if spec.research_report and spec.research_report.verified_facts:
+            research_line = (
+                f"\n🔎 <b>Web Research:</b> {len(spec.research_report.verified_facts)} verified fact(s) "
+                f"({html.escape(spec.research_report.provider)})"
+            )
+
+        draft_text = f"📝 <b>DRAFT READY (Job: <code>{job_id[-8:]}</code>)</b>{timing_line}{credit_line}{research_line}\n\n"
         draft_text += f"<b>Topic:</b> {html.escape(spec.topic)}\n"
         draft_text += f"<b>Angle:</b> {html.escape(spec.editorial_angle)}\n"
         draft_text += f"<b>Hook:</b> {html.escape(spec.hook)}\n\n"
@@ -833,6 +840,9 @@ async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFA
                 source_url=source_url,
                 source_caption=source_caption,
                 source_title=source_title,
+                research_context=(
+                    spec.research_report.to_prompt_block() if spec.research_report else None
+                ),
             )
             context.user_data[f"caption_{platform}_{job_id}"] = caption
 

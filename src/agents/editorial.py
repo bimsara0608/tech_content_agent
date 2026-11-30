@@ -25,6 +25,7 @@ from datetime import datetime
 from src.logger import get_logger
 from src.config import Settings
 from src.agents.llm_client import LLMClient
+from src.agents.researcher import ProductResearchAgent, ResearchReport
 
 logger = get_logger(__name__)
 
@@ -199,6 +200,9 @@ class StorySpec(BaseModel):
     # NarrationSpec is populated by Python after generation, not by the LLM.
     # We store it on the model so it travels through the pipeline cleanly.
     narration: Optional[NarrationSpec] = Field(None, description="Python-calculated narration metrics")
+    research_report: Optional[ResearchReport] = Field(
+        None, description="Verified web research facts gathered before script generation"
+    )
 
 
 # =============================================================================
@@ -241,6 +245,7 @@ class EditorialAgent:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.llm = LLMClient(settings)
+        self.researcher = ProductResearchAgent(settings, llm_client=self.llm)
         self.db_path = settings.paths.db_file
         self.cfg = settings.editorial_v2
 
@@ -269,8 +274,18 @@ class EditorialAgent:
         """
         logger.info(f"[Editorial V2] Starting draft generation for Job {job_id}")
 
-        # 1. Fetch metadata
+        # 1. Fetch metadata & optional source title
         platform, author, caption = await self._fetch_metadata(job_id)
+        source_title = await self._fetch_source_title(job_id)
+
+        # 1b. Run live product/tech web research (non-fatal)
+        research_report = await self.researcher.research_topic(
+            source_caption=caption,
+            source_author=author,
+            user_insight=user_insight,
+            source_title=source_title,
+        )
+        research_context = research_report.to_prompt_block()
 
         # 2. Get video duration
         video_duration = await self._resolve_video_duration(job_id, video_path)
@@ -295,6 +310,7 @@ class EditorialAgent:
             author=author,
             caption=caption,
             user_insight=user_insight,
+            research_context=research_context,
             video_duration=video_duration,
             target_duration=target_duration,
             target_words=target_words,
@@ -303,6 +319,10 @@ class EditorialAgent:
 
         # 6. Check ending quality (attempt one automatic fix if poor)
         spec = await self._validate_and_fix_ending(spec, target_duration, target_words, tolerance_words)
+
+        # Attach research report if non-empty
+        if research_report.verified_facts or research_report.summary or research_report.official_creator_or_org:
+            spec.research_report = research_report
 
         # 7. Attach Python-calculated NarrationSpec
         actual_words = count_script_words(spec.script)
@@ -360,6 +380,8 @@ class EditorialAgent:
         actual_words = count_script_words(latest_spec.script)
         estimated_dur = estimate_duration_seconds(actual_words, self.cfg.target_wpm)
 
+        research_context = latest_spec.research_report.to_prompt_block() if latest_spec.research_report else ""
+
         spec = await self._revise_with_timing_loop(
             current_spec=latest_spec,
             revision_instructions=revision_instructions,
@@ -368,9 +390,11 @@ class EditorialAgent:
             tolerance_words=tolerance_words,
             actual_words=actual_words,
             estimated_dur=estimated_dur,
+            research_context=research_context,
         )
 
         spec = await self._validate_and_fix_ending(spec, target_duration, target_words, tolerance_words)
+        spec.research_report = latest_spec.research_report
 
         new_actual_words = count_script_words(spec.script)
         new_estimated_dur = estimate_duration_seconds(new_actual_words, self.cfg.target_wpm)
@@ -416,6 +440,7 @@ class EditorialAgent:
         target_duration: float,
         target_words: int,
         tolerance_words: int,
+        research_context: str = "",
     ) -> StorySpec:
         """Call the LLM and retry up to max_timing_revisions if timing fails."""
         system_prompt = self._build_system_prompt()
@@ -427,6 +452,7 @@ class EditorialAgent:
             video_duration=video_duration,
             target_duration=target_duration,
             target_words=target_words,
+            research_context=research_context,
         )
 
         last_spec = None
@@ -484,17 +510,21 @@ class EditorialAgent:
         tolerance_words: int,
         actual_words: int,
         estimated_dur: float,
+        research_context: str = "",
     ) -> StorySpec:
         """Apply user revision instructions and validate timing."""
         system_prompt = (
             "You are an expert technology video scriptwriter. "
             "You are revising an existing narration based on user feedback. "
             "Keep the parts the user liked; change only what they asked for. "
+            "If VERIFIED WEB RESEARCH is supplied, use it to keep technical facts and specs accurate. "
             "The narration must remain conversational, technically accurate, and never robotic."
         )
 
         current_text = "\n".join(f"- {s.speaker}: {s.text}" for s in current_spec.script)
+        research_block = f"{research_context}\n\n" if research_context else ""
         user_prompt = (
+            f"{research_block}"
             f"CURRENT NARRATION:\n{current_text}\n\n"
             f"CURRENT WORD COUNT: {actual_words}\n"
             f"ESTIMATED DURATION: {estimated_dur:.1f}s\n"
@@ -616,11 +646,14 @@ class EditorialAgent:
             "Turn the supplied source material and the user's editorial perspective into a "
             "natural spoken narration for a short-form video.\n\n"
             "PRIMARY RULE\n"
-            "Tell the truth about what is actually shown. Never invent facts.\n\n"
+            "Tell the truth about what is actually shown. Never invent facts.\n"
+            "When VERIFIED WEB RESEARCH is provided, use those verified specs, product names, "
+            "and practical applications to ground the narration accurately.\n\n"
             "ATTRIBUTION RULES\n"
             "- Carefully distinguish the post uploader from the actual developer/researcher.\n"
             "- The post uploader may simply be a media curator sharing someone else's work.\n"
-            "- Only attribute development to a person/org if the caption explicitly states it.\n"
+            "- Attribute development to a person/org if explicitly stated in the caption OR verified "
+            "in the supplied VERIFIED WEB RESEARCH block.\n"
             "- If an organization name is in a foreign language AND has a well-known official "
             "English name, use the English name. Do NOT invent translations for names that "
             "have no recognized English equivalent. Do NOT translate person names.\n"
@@ -659,6 +692,7 @@ class EditorialAgent:
         video_duration: float,
         target_duration: float,
         target_words: int,
+        research_context: str = "",
     ) -> str:
         lines = []
 
@@ -666,6 +700,10 @@ class EditorialAgent:
             lines.append("=== USER'S EDITORIAL PERSPECTIVE ===")
             lines.append(f'"{user_insight}"')
             lines.append("Use this as your editorial lens throughout the script.\n")
+
+        if research_context:
+            lines.append(research_context)
+            lines.append("")
 
         lines += [
             f"SOURCE PLATFORM: {platform}",
@@ -729,6 +767,22 @@ class EditorialAgent:
                 row["source_caption"] or "",
             )
 
+    async def _fetch_source_title(self, job_id: str) -> Optional[str]:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                "SELECT source_metadata FROM content_jobs WHERE id = ?",
+                (job_id,),
+            )
+            row = await cursor.fetchone()
+            if not row or not row["source_metadata"]:
+                return None
+            try:
+                meta = json.loads(row["source_metadata"])
+                return meta.get("title")
+            except Exception:
+                return None
+
     async def _resolve_video_duration(
         self, job_id: str, video_path: Optional[str]
     ) -> float:
@@ -784,6 +838,7 @@ class EditorialAgent:
     ) -> None:
         narration_json = spec.narration.model_dump_json() if spec.narration else None
         attribution_json = spec.attribution.model_dump_json() if spec.attribution else None
+        source_facts_json = spec.research_report.model_dump_json() if spec.research_report else None
 
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
@@ -791,9 +846,9 @@ class EditorialAgent:
                 INSERT OR REPLACE INTO story_specs (
                     job_id, version, topic, novelty, editorial_angle,
                     audience, hook, script, visual_beats,
-                    attribution, narration_spec,
+                    attribution, narration_spec, source_facts,
                     source_duration, target_output_duration, loop_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -807,6 +862,7 @@ class EditorialAgent:
                     json.dumps([v.model_dump() for v in spec.visual_beats]),
                     attribution_json,
                     narration_json,
+                    source_facts_json,
                     source_duration,
                     target_output_duration,
                     loop_count,
@@ -836,7 +892,7 @@ class EditorialAgent:
             cursor = await db.execute(
                 """
                 SELECT version, topic, novelty, editorial_angle, audience, hook, script,
-                       visual_beats, attribution, narration_spec,
+                       visual_beats, attribution, narration_spec, source_facts,
                        source_duration, target_output_duration, loop_count
                 FROM story_specs
                 WHERE job_id = ?
@@ -893,6 +949,14 @@ class EditorialAgent:
             except Exception:
                 pass
 
+        # Parse research report if stored
+        research_report = None
+        if row["source_facts"]:
+            try:
+                research_report = ResearchReport(**json.loads(row["source_facts"]))
+            except Exception:
+                pass
+
         spec = StorySpec(
             topic=row["topic"],
             novelty=row["novelty"],
@@ -904,6 +968,7 @@ class EditorialAgent:
             script=script,
             visual_beats=visual_beats,
             narration=narration,
+            research_report=research_report,
         )
 
         return (

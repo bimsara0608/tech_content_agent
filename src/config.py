@@ -69,9 +69,18 @@ class LLMConfig(BaseModel):
     model: str = "phi4-mini"
     fallback_model: str = "qwen3:4b"
     temperature: float = 0.7
-    max_tokens: int = 2048
+    max_tokens: int = 4096
     timeout_seconds: int = 120
     max_context_length: int = 4096
+
+
+class ResearchConfig(BaseModel):
+    """Live web research grounding configuration."""
+    enabled: bool = True
+    max_queries: int = 2
+    max_results_per_query: int = 4
+    timeout_seconds: int = 15
+    gemini_model: str = "gemini-2.5-flash"
 
 
 class TTSConfig(BaseModel):
@@ -241,6 +250,7 @@ class Settings(BaseModel):
     paths: PathsConfig = Field(default_factory=PathsConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     llm_api: LLMSettings = Field(default_factory=LLMSettings)
+    research: ResearchConfig = Field(default_factory=ResearchConfig)
     tts: TTSConfig = Field(default_factory=TTSConfig)
     video: VideoConfig = Field(default_factory=VideoConfig)
     brand: BrandConfig = Field(default_factory=BrandConfig)
@@ -261,6 +271,7 @@ class Settings(BaseModel):
     linkedin_access_token: str = ""
     rapidapi_key: str = ""
     rapidapi_host: str = ""
+    gemini_api_key: str = ""
     authorized_user_ids: list[int] = Field(default_factory=list)
     app_secret_key: str = ""
     project_root: Path = PROJECT_ROOT
@@ -304,6 +315,8 @@ def _load_env_secrets() -> dict[str, Any]:
         secrets["rapidapi_key"] = rapidapi_key
     if rapidapi_host := os.getenv("RAPIDAPI_HOST"):
         secrets["rapidapi_host"] = rapidapi_host
+    if gemini_key := os.getenv("GEMINI_API_KEY"):
+        secrets["gemini_api_key"] = gemini_key
 
     # Parse comma-separated user IDs
     if user_ids_str := os.getenv("AUTHORIZED_USER_IDS"):

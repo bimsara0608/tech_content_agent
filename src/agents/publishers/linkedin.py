@@ -76,6 +76,7 @@ class LinkedinCaptionAgent:
         source_url: Optional[str] = None,
         source_caption: Optional[str] = None,
         source_title: Optional[str] = None,
+        research_context: Optional[str] = None,
     ) -> LinkedinCaption:
         """Generate a concise LinkedIn summary post with owner-matched title and credit."""
         persona = self.settings.editorial.persona or "Mechatronics/Robotics engineer"
@@ -114,6 +115,7 @@ class LinkedinCaptionAgent:
             f"Verified Attribution (TOP PRIORITY FOR CREDIT):\n{attribution_context}\n\n"
             f"Source Title (from owner metadata, if any):\n{source_title or 'N/A'}\n\n"
             f"Original Owner Caption / Post Text:\n{source_caption or 'N/A'}\n\n"
+            f"{(research_context + chr(10) + chr(10)) if research_context else ''}"
             f"Topic: {spec.topic}\n"
             f"Novelty / Core Capability: {spec.novelty}\n"
             f"Engineering Angle: {spec.editorial_angle}\n"

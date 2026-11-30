@@ -18,7 +18,8 @@ $env:PATH = (Join-Path $PSScriptRoot ".venv\Scripts") + ";" + $env:PATH
 
 # 2. Install package dependencies if needed
 $InstalledMarker = Join-Path $PSScriptRoot ".venv\.tca_installed"
-if (-not (Test-Path $InstalledMarker)) {
+$NeedsInstall = (-not (Test-Path $InstalledMarker)) -or ((Get-Item "pyproject.toml").LastWriteTimeUtc -gt (Get-Item $InstalledMarker).LastWriteTimeUtc)
+if ($NeedsInstall) {
     Write-Host "[2/4] Installing dependencies (pip install -e .)..." -ForegroundColor Yellow
     & $Py -m pip install --upgrade pip
     & $Py -m pip install -e .
