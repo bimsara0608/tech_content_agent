@@ -121,25 +121,29 @@ class VideoRenderer:
         )
 
         if is_landscape:
-            # Landscape video: preserve original dimensions, just apply pixel
-            # format normalization and overlay captions. No letterboxing!
+            # Landscape video: preserve original display aspect ratio with square
+            # pixels (setsar=1) and even dimensions for H.264, without letterboxing.
             logger.info(
                 f"Landscape source detected ({plan.source_width}x{plan.source_height}). "
                 "Skipping letterbox normalization."
             )
-            video_filter_chain = (
-                f"format=yuv420p,"
-                f"{drawtext_chain}"
-            )
+            filters = [
+                "scale=trunc(iw*sar/2)*2:trunc(ih/2)*2",
+                "setsar=1",
+                "format=yuv420p",
+            ]
         else:
-            # Portrait or unknown: normalize to 1080x1920 so captions are
-            # correctly sized for Shorts / Reels output.
-            video_filter_chain = (
-                f"scale=1080:1920:force_original_aspect_ratio=decrease,"
-                f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2,"
-                f"format=yuv420p,"
-                f"{drawtext_chain}"
-            )
+            # Portrait or unknown: normalize to 1080x1920 with square pixels (setsar=1)
+            # so SAR/DAR metadata is explicitly 1:1 / 9:16 for Telegram, Shorts, and Reels.
+            filters = [
+                "scale=1080:1920:force_original_aspect_ratio=decrease",
+                "pad=1080:1920:(ow-iw)/2:(oh-ih)/2",
+                "setsar=1",
+                "format=yuv420p",
+            ]
+        if drawtext_chain:
+            filters.append(drawtext_chain)
+        video_filter_chain = ",".join(filters)
 
         # ── Step 3: Decide audio strategy and build the render command ────────
         is_video_source = plan.source_media_type == "video"
@@ -229,6 +233,7 @@ class VideoRenderer:
             "-preset", "fast",
             "-c:a", "aac",
             "-b:a", "192k",
+            "-movflags", "+faststart",
             output_path,
         ]
 
@@ -258,8 +263,28 @@ class VideoRenderer:
             "-preset", "fast",
             "-c:a", "aac",
             "-b:a", "192k",
+            "-movflags", "+faststart",
             output_path,
         ]
+
+    async def extract_thumbnail(self, video_path: str, thumb_path: str) -> str | None:
+        """Extract a single JPEG frame preserving video SAR/aspect ratio for Telegram previews."""
+        cmd = [
+            "ffmpeg", "-y",
+            "-ss", "0.5",
+            "-i", video_path,
+            "-frames:v", "1",
+            "-vf", "scale=trunc(iw*sar/2)*2:trunc(ih/2)*2",
+            "-q:v", "3",
+            thumb_path,
+        ]
+        try:
+            await self._run_command(cmd)
+            if Path(thumb_path).exists():
+                return thumb_path
+        except Exception as e:
+            logger.warning(f"Thumbnail extraction failed (non-fatal): {e}")
+        return None
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 

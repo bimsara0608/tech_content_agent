@@ -675,23 +675,46 @@ async def process_video_pipeline(
         context.user_data[f"final_video_path_{job_id}"] = final_video_path
         
         import html
+        from pathlib import Path
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        from src.media.planner import ShotPlanner
+
         keyboard = [[
             InlineKeyboardButton("✅ Approve Video", callback_data=f"approve-video_{job_id}")
         ]]
-        
-        with open(final_video_path, 'rb') as video_file:
-            await context.bot.send_video(
-                chat_id=chat_id,
-                video=video_file,
-                caption=f"Here is your final video for <code>{html.escape(plan.job_id[-8:])}</code>!\n\nClick Approve below to move to Publishing.",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup(keyboard),
-                supports_streaming=True,
-                read_timeout=120,
-                write_timeout=120,
-                connect_timeout=120
-            )
+
+        # Probe output dimensions and extract a matching-aspect thumbnail so
+        # Telegram never squishes portrait/landscape videos into a 1:1 square.
+        planner = ShotPlanner(settings)
+        out_width, out_height = await planner.get_video_dimensions(final_video_path)
+        thumb_candidate = str(Path(settings.paths.renders_dir) / f"{job_id}_thumb.jpg")
+        thumb_path = await renderer.extract_thumbnail(final_video_path, thumb_candidate)
+
+        try:
+            with open(final_video_path, 'rb') as video_file:
+                thumb_file = open(thumb_path, 'rb') if thumb_path else None
+                try:
+                    await context.bot.send_video(
+                        chat_id=chat_id,
+                        video=video_file,
+                        duration=max(1, int(round(plan.total_duration_sec))) if plan.total_duration_sec else None,
+                        width=out_width or None,
+                        height=out_height or None,
+                        thumbnail=thumb_file,
+                        caption=f"Here is your final video for <code>{html.escape(plan.job_id[-8:])}</code>!\n\nClick Approve below to move to Publishing.",
+                        parse_mode="HTML",
+                        reply_markup=InlineKeyboardMarkup(keyboard),
+                        supports_streaming=True,
+                        read_timeout=120,
+                        write_timeout=120,
+                        connect_timeout=120
+                    )
+                finally:
+                    if thumb_file:
+                        thumb_file.close()
+        finally:
+            if thumb_path and Path(thumb_path).exists():
+                Path(thumb_path).unlink(missing_ok=True)
             
     except Exception as e:
         logger.exception(f"Video Pipeline failed for Job {job_id}")

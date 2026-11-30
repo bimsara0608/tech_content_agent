@@ -7,6 +7,7 @@ Analyzes the generated audio and the StorySpec to build a precise Render Plan.
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 from pydantic import BaseModel
 
@@ -76,13 +77,17 @@ class ShotPlanner:
             return 3.0
 
     async def get_video_dimensions(self, filepath: str) -> tuple[int, int]:
-        """Returns (width, height) of a video file using ffprobe."""
+        """
+        Return display (width, height) of a video file using ffprobe,
+        accounting for sample aspect ratio (SAR) and rotation metadata.
+        """
         cmd = [
             "ffprobe", "-v", "error",
             "-select_streams", "v:0",
-            "-show_entries", "stream=width,height",
-            "-of", "csv=p=0",
-            filepath
+            "-show_entries", "stream=width,height,sample_aspect_ratio:stream_tags=rotate",
+            "-show_entries", "stream_side_data=rotation",
+            "-of", "json",
+            filepath,
         ]
         try:
             process = await asyncio.create_subprocess_exec(
@@ -92,9 +97,46 @@ class ShotPlanner:
             )
             stdout, _ = await process.communicate()
             if process.returncode == 0 and stdout:
-                parts = stdout.decode().strip().split(",")
-                if len(parts) == 2:
-                    return int(parts[0]), int(parts[1])
+                data = json.loads(stdout.decode("utf-8", errors="replace"))
+                streams = data.get("streams") or []
+                if streams:
+                    stream = streams[0]
+                    width = int(stream.get("width") or 0)
+                    height = int(stream.get("height") or 0)
+                    if width <= 0 or height <= 0:
+                        return 0, 0
+
+                    # Apply non-square pixel aspect ratio (SAR) if present
+                    sar = stream.get("sample_aspect_ratio") or ""
+                    if ":" in sar:
+                        try:
+                            sar_num, sar_den = (int(x) for x in sar.split(":", 1))
+                            if sar_num > 0 and sar_den > 0 and sar_num != sar_den:
+                                width = round(width * sar_num / sar_den)
+                        except ValueError:
+                            pass
+
+                    # Check rotation metadata (tags.rotate or Display Matrix side_data)
+                    rotation = 0
+                    tags = stream.get("tags") or {}
+                    if "rotate" in tags:
+                        try:
+                            rotation = int(float(tags["rotate"]))
+                        except (TypeError, ValueError):
+                            rotation = 0
+                    if rotation == 0:
+                        for sd in stream.get("side_data_list") or []:
+                            if "rotation" in sd:
+                                try:
+                                    rotation = int(float(sd["rotation"]))
+                                    break
+                                except (TypeError, ValueError):
+                                    pass
+
+                    if abs(rotation) % 180 == 90:
+                        width, height = height, width
+
+                    return width, height
         except Exception as e:
             logger.error(f"Failed to detect video dimensions: {e}")
         return 0, 0
