@@ -83,6 +83,38 @@ class ResearchConfig(BaseModel):
     gemini_model: str = "gemini-2.5-flash"
 
 
+class PlatformScheduleConfig(BaseModel):
+    """Peak posting preferences for a single platform (0=Mon .. 6=Sun)."""
+    preferred_days: list[int] = Field(default_factory=lambda: [1, 2, 3])
+    peak_hours: list[str] = Field(default_factory=lambda: ["09:00", "13:00", "18:00"])
+
+
+def _default_schedule_platforms() -> dict[str, PlatformScheduleConfig]:
+    return {
+        "linkedin": PlatformScheduleConfig(
+            preferred_days=[1, 2, 3],  # Tue, Wed, Thu
+            peak_hours=["07:30", "08:30", "12:15", "17:00"],
+        ),
+        "youtube": PlatformScheduleConfig(
+            preferred_days=[0, 4, 5, 6],  # Mon, Fri, Sat, Sun
+            peak_hours=["16:30", "18:30", "20:00"],
+        ),
+        "tiktok": PlatformScheduleConfig(
+            preferred_days=[1, 2, 3],  # Tue, Wed, Thu
+            peak_hours=["09:00", "14:30", "18:00"],
+        ),
+    }
+
+
+class SchedulingConfig(BaseModel):
+    """Smart publish queue and peak-window scheduling configuration."""
+    enabled: bool = True
+    timezone: str = "Asia/Colombo"
+    poll_interval_seconds: int = 30
+    min_gap_minutes: int = 120
+    platforms: dict[str, PlatformScheduleConfig] = Field(default_factory=_default_schedule_platforms)
+
+
 class TTSConfig(BaseModel):
     """Text-to-Speech configuration."""
     provider: str = "edge-tts"
@@ -251,6 +283,7 @@ class Settings(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     llm_api: LLMSettings = Field(default_factory=LLMSettings)
     research: ResearchConfig = Field(default_factory=ResearchConfig)
+    scheduling: SchedulingConfig = Field(default_factory=SchedulingConfig)
     tts: TTSConfig = Field(default_factory=TTSConfig)
     video: VideoConfig = Field(default_factory=VideoConfig)
     brand: BrandConfig = Field(default_factory=BrandConfig)
@@ -317,6 +350,8 @@ def _load_env_secrets() -> dict[str, Any]:
         secrets["rapidapi_host"] = rapidapi_host
     if gemini_key := os.getenv("GEMINI_API_KEY"):
         secrets["gemini_api_key"] = gemini_key
+    if schedule_tz := os.getenv("SCHEDULE_TIMEZONE"):
+        secrets["_schedule_timezone"] = schedule_tz
 
     # Parse comma-separated user IDs
     if user_ids_str := os.getenv("AUTHORIZED_USER_IDS"):
@@ -368,10 +403,14 @@ def load_settings(
     env_secrets = _load_env_secrets()
 
     # Merge: YAML config + env secrets + project root
+    schedule_tz_override = env_secrets.pop("_schedule_timezone", None)
     merged = {**yaml_data, **env_secrets, "project_root": root}
 
     # Build settings
     settings = Settings(**merged)
+
+    if schedule_tz_override:
+        settings.scheduling.timezone = schedule_tz_override
 
     # Resolve paths to absolute
     settings.paths = settings.paths.resolve(root)

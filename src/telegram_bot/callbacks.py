@@ -6,6 +6,9 @@ This module handles the clicks on Inline Keyboard Buttons (like Approve/Revise).
 
 from __future__ import annotations
 
+import asyncio
+import html
+
 from telegram import Update
 from telegram.ext import ContextTypes
 import asyncio
@@ -161,20 +164,83 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         
     elif action == "back-to-platforms":
         from src.telegram_bot.handlers import process_publishing_pipeline
+        context.user_data.pop("waiting_for_schedule_time", None)
         await query.message.delete()
         await process_publishing_pipeline(query.message.chat_id, context, job_id)
         
-    elif action.startswith("approve-caption-"):
-        platform = action.split("-")[2]
+    elif action.startswith("approve-caption-") or action.startswith("post-now-"):
+        platform = action.rsplit("-", 1)[-1]
         from src.telegram_bot.handlers import process_platform_publish
         await process_platform_publish(query.message.chat_id, context, job_id, platform, query.message.message_id)
-        
+
+    elif action.startswith("sched-best-"):
+        platform = action.rsplit("-", 1)[-1]
+        from src.scheduler import PublishScheduler
+        from src.telegram_bot.handlers import process_platform_schedule
+
+        scheduler = PublishScheduler(settings)
+        slot_utc, local_label = await scheduler.get_next_best_slot(platform)
+        await process_platform_schedule(
+            query.message.chat_id,
+            context,
+            job_id,
+            platform,
+            slot_utc,
+            local_label,
+            message_id_to_edit=query.message.message_id,
+        )
+
+    elif action.startswith("sched-pick-"):
+        platform = action.rsplit("-", 1)[-1]
+        tz_name = settings.scheduling.timezone
+        context.user_data["waiting_for_schedule_time"] = (job_id, platform)
+        safe_orig = html.escape(query.message.text or "")
+        await query.edit_message_text(
+            text=(
+                f"{safe_orig}\n\n"
+                f"🗓️ <b>Schedule Time Requested ({html.escape(platform.upper())})</b>\n"
+                f"Reply with when to publish in <code>{html.escape(tz_name)}</code>.\n"
+                f"Examples: <code>in 2h</code>, <code>08:30</code>, <code>tomorrow 9am</code>, <code>2026-12-03 18:00</code>"
+            ),
+            parse_mode="HTML",
+        )
+
+    elif action == "cancel-sched":
+        from src.scheduler import PublishScheduler
+
+        scheduler = PublishScheduler(settings)
+        try:
+            sched_id = int(job_id)
+        except ValueError:
+            await query.edit_message_text("❌ Invalid schedule ID.")
+            return
+        cancelled = await scheduler.cancel_post(sched_id)
+        if not cancelled:
+            await query.edit_message_text("⚠️ That scheduled item is already published, cancelled, or not found.")
+        else:
+            note = (
+                "\n<i>(Note: Video was already uploaded to YouTube as Private — delete/edit in YouTube Studio if needed.)</i>"
+                if cancelled.get("mode") == "youtube_native"
+                else ""
+            )
+            await query.edit_message_text(
+                f"🚫 Cancelled scheduled <b>{html.escape(cancelled['platform'].upper())}</b> post <code>#{sched_id}</code> "
+                f"(was <code>{html.escape(cancelled.get('local_display') or cancelled['scheduled_at_utc'])}</code>).{note}",
+                parse_mode="HTML",
+            )
+
     elif action.startswith("revise-caption-"):
         platform = action.split("-")[2]
-        
+        context.user_data.pop("waiting_for_schedule_time", None)
+        safe_orig = html.escape(query.message.text or "")
+
         await query.edit_message_text(
-            text=f"{query.message.text}\n\n✏️ **CAPTION REVISION REQUESTED**\nPlease reply to this message with your instructions on how to fix the caption for {platform}.",
-            parse_mode="Markdown"
+            text=(
+                f"{safe_orig}\n\n"
+                f"✏️ <b>CAPTION REVISION REQUESTED</b>\n"
+                f"Please reply to this message with your instructions on how to fix the caption for {html.escape(platform)}."
+            ),
+            parse_mode="HTML",
         )
         
         # Save state for the message handler to catch

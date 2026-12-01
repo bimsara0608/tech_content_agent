@@ -7,6 +7,7 @@ with our settings and handlers, and starts the polling loop.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -15,9 +16,36 @@ from telegram.request import HTTPXRequest
 
 from src.config import Settings
 from src.logger import get_logger
+from src.scheduler import PublishScheduler
 from src.telegram_bot.handlers import start_command
 
 logger = get_logger(__name__)
+
+
+async def _on_post_init(application: Application) -> None:
+    """Start the background PublishScheduler worker inside Telegram's event loop."""
+    settings: Settings = application.bot_data["settings"]
+    if not settings.scheduling.enabled:
+        logger.info("PublishScheduler disabled in settings.")
+        return
+
+    scheduler = PublishScheduler(settings)
+    scheduler.ensure_schema()
+    application.bot_data["scheduler"] = scheduler
+    application.bot_data["scheduler_task"] = asyncio.create_task(
+        scheduler.run_worker_loop(bot=application.bot)
+    )
+
+
+async def _on_post_shutdown(application: Application) -> None:
+    """Gracefully stop the background PublishScheduler worker on bot exit."""
+    task = application.bot_data.get("scheduler_task")
+    if task and not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 def start_bot(settings: Settings) -> None:
@@ -41,6 +69,8 @@ def start_bot(settings: Settings) -> None:
         Application.builder()
         .token(settings.telegram_bot_token)
         .request(req)
+        .post_init(_on_post_init)
+        .post_shutdown(_on_post_shutdown)
         .build()
     )
 
@@ -52,13 +82,14 @@ def start_bot(settings: Settings) -> None:
     # When a user types /start, it triggers the start_command function we wrote
     from telegram.ext import MessageHandler, filters, CallbackQueryHandler
     from src.telegram_bot.handlers import (
-        handle_message, handle_video, status_command, history_command, cancel_command
+        handle_message, handle_video, status_command, history_command, cancel_command, queue_command
     )
     from src.telegram_bot.callbacks import handle_callback_query
     
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("status", status_command))
     application.add_handler(CommandHandler("history", history_command))
+    application.add_handler(CommandHandler("queue", queue_command))
     application.add_handler(CommandHandler("cancel", cancel_command))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     application.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, handle_video))

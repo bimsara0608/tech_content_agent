@@ -40,9 +40,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     # 4. If authorized, greet the user
     welcome_message = (
-        "👋 Welcome to Tech Content Agent V1!\n\n"
-        "I am your personal AI video production assistant.\n"
-        "To get started, simply paste a link from Facebook, Instagram, LinkedIn, or TikTok."
+        "👋 Welcome to Tech Content Agent!\n\n"
+        "I am your personal AI video production & publishing assistant.\n"
+        "Paste a link from Facebook, Instagram, LinkedIn, TikTok, or YouTube to start.\n"
+        "Commands: /status · /history · /queue · /cancel"
     )
     await update.message.reply_text(welcome_message)
 
@@ -77,6 +78,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         context.user_data.pop("fallback_needs", None)
         context.user_data.pop("waiting_for_revision", None)
         context.user_data.pop("waiting_for_insight", None)
+        context.user_data.pop("waiting_for_schedule_time", None)
         
         await update.message.reply_text(f"🔍 Analyzing URL...\n{text}")
         
@@ -193,6 +195,30 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await process_caption_revision(update, context, job_to_revise, platform, text)
             else:
                 await process_editorial_revision(update, context, job_to_revise, text)
+        elif sched_target := context.user_data.get("waiting_for_schedule_time"):
+            job_to_sched, sched_platform = sched_target
+            from src.scheduler import parse_custom_schedule_time
+
+            try:
+                sched_utc, local_label = parse_custom_schedule_time(
+                    text, settings.scheduling.timezone
+                )
+            except ValueError as err:
+                await update.message.reply_text(
+                    f"⚠️ {err}\n*(Or send /cancel to abort.)*",
+                    parse_mode="Markdown",
+                )
+                return
+
+            context.user_data.pop("waiting_for_schedule_time", None)
+            await process_platform_schedule(
+                update.effective_chat.id,
+                context,
+                job_to_sched,
+                sched_platform,
+                sched_utc,
+                local_label,
+            )
         elif job_for_insight := context.user_data.get("waiting_for_insight"):
             # The user provided their insight!
             context.user_data.pop("waiting_for_insight")
@@ -287,21 +313,65 @@ async def history_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Cancel any active conversational states (like manual fallback)."""
+    """Cancel any active conversational states (manual fallback, insight, or scheduling)."""
     active_job = context.user_data.pop("active_fallback_job", None)
     context.user_data.pop("fallback_needs", None)
-    
+    sched_pending = context.user_data.pop("waiting_for_schedule_time", None)
+
     if active_job:
         settings = context.bot_data.get("settings")
         from src.telegram_bot.job_manager import JobManager
         from src.state.machine import JobState
-        
+
         job_manager = JobManager(settings)
         await job_manager.update_job_state(active_job, JobState.FAILED_RETRYABLE, error_msg="Cancelled by user")
-        
+
         await update.message.reply_text(f"🚫 Cancelled manual fallback for job `{active_job[-8:]}`.", parse_mode="Markdown")
+    elif sched_pending:
+        await update.message.reply_text("🚫 Cancelled custom schedule input.")
     else:
         await update.message.reply_text("Nothing to cancel right now!")
+
+
+async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show upcoming scheduled posts with inline Cancel buttons."""
+    user_id = update.effective_user.id
+    authorized_users: list[int] = context.bot_data.get("authorized_users", [])
+    if user_id not in authorized_users:
+        return
+
+    settings = context.bot_data.get("settings")
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from src.scheduler import PublishScheduler
+
+    scheduler = PublishScheduler(settings)
+    items = await scheduler.list_upcoming()
+    if not items:
+        await update.message.reply_text("📭 Your publish queue is currently empty.")
+        return
+
+    lines = ["📅 <b>Scheduled Publish Queue</b>\n"]
+    buttons: list[list[InlineKeyboardButton]] = []
+    for item in items:
+        mode_tag = "YouTube native" if item["mode"] == "youtube_native" else "Local queue"
+        lines.append(
+            f"• <b>#{item['id']}</b> | <b>{html.escape(item['platform'].upper())}</b> "
+            f"| Job <code>{html.escape(item['job_id'][-8:])}</code>\n"
+            f"   ⏰ {html.escape(item.get('local_display') or item['scheduled_at_utc'])} <i>({mode_tag})</i>"
+        )
+        if item["status"] in ("queued", "scheduled_native"):
+            buttons.append([
+                InlineKeyboardButton(
+                    f"❌ Cancel #{item['id']} ({item['platform'].upper()})",
+                    callback_data=f"cancel-sched_{item['id']}",
+                )
+            ])
+
+    await update.message.reply_text(
+        "\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
+    )
 
 
 async def restore_model_task(settings, original_model: str, delay_sec: float, bot, chat_id: int):
@@ -860,23 +930,15 @@ async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFA
             return
             
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-        keyboard = [
-            [
-                InlineKeyboardButton("✅ Approve & Post", callback_data=f"approve-caption-{platform}_{job_id}"),
-                InlineKeyboardButton("✏️ Revise Caption", callback_data=f"revise-caption-{platform}_{job_id}")
-            ],
-            [
-                InlineKeyboardButton("🔙 Back to Platforms", callback_data=f"back-to-platforms_{job_id}")
-            ]
-        ]
-        
+
+        slot_footer, reply_markup = await _build_caption_review_controls(platform, job_id, settings)
         parse_mode = "HTML" if platform == "linkedin" else "Markdown"
         await context.bot.edit_message_text(
-            chat_id=chat_id, 
+            chat_id=chat_id,
             message_id=message_id_to_edit,
-            text=caption_text,
+            text=caption_text + slot_footer,
             parse_mode=parse_mode,
-            reply_markup=InlineKeyboardMarkup(keyboard)
+            reply_markup=reply_markup,
         )
         
     except Exception as e:
@@ -887,6 +949,147 @@ async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFA
         await context.bot.edit_message_text(
             chat_id=chat_id, message_id=message_id_to_edit, text=f"❌ Failed to generate caption:\n{error_text}"
         )
+
+async def _build_caption_review_controls(platform: str, job_id: str, settings):
+    """Build schedule-slot footer text and review/publish inline keyboard."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from src.scheduler import PublishScheduler
+
+    slot_footer = ""
+    best_btn_label = "⏰ Best Time"
+    if settings.scheduling.enabled:
+        try:
+            scheduler = PublishScheduler(settings)
+            _, local_label = await scheduler.get_next_best_slot(platform)
+            if platform == "linkedin":
+                slot_footer = f"\n\n⏰ <b>Next Optimal Slot:</b> <code>{html.escape(local_label)}</code>"
+            else:
+                slot_footer = f"\n\n⏰ **Next Optimal Slot:** `{local_label}`"
+        except Exception as exc:
+            logger.warning(f"Could not compute next optimal slot for {platform}: {exc}")
+
+    keyboard = [
+        [
+            InlineKeyboardButton("🚀 Post Now", callback_data=f"post-now-{platform}_{job_id}"),
+            InlineKeyboardButton(best_btn_label, callback_data=f"sched-best-{platform}_{job_id}"),
+        ],
+        [
+            InlineKeyboardButton("🗓️ Pick Time", callback_data=f"sched-pick-{platform}_{job_id}"),
+            InlineKeyboardButton("✏️ Revise Caption", callback_data=f"revise-caption-{platform}_{job_id}"),
+        ],
+        [
+            InlineKeyboardButton("🔙 Back to Platforms", callback_data=f"back-to-platforms_{job_id}"),
+        ],
+    ]
+    return slot_footer, InlineKeyboardMarkup(keyboard)
+
+
+async def process_platform_schedule(
+    chat_id: int,
+    context: ContextTypes.DEFAULT_TYPE,
+    job_id: str,
+    platform: str,
+    scheduled_utc,
+    local_display: str,
+    message_id_to_edit: int | None = None,
+) -> None:
+    """Schedule a post via YouTube native publishAt or the local SQLite queue."""
+    from pathlib import Path
+    from src.scheduler import PublishScheduler
+    from src.state.machine import JobState
+    from src.telegram_bot.job_manager import JobManager
+
+    settings = context.application.bot_data["settings"]
+    job_manager = JobManager(settings)
+    scheduler = PublishScheduler(settings)
+
+    caption = context.user_data.get(f"caption_{platform}_{job_id}")
+    if not caption:
+        err_msg = "❌ Could not find the generated caption. Please select the platform again."
+        if message_id_to_edit:
+            await context.bot.edit_message_text(chat_id=chat_id, message_id=message_id_to_edit, text=err_msg)
+        else:
+            await context.bot.send_message(chat_id=chat_id, text=err_msg)
+        return
+
+    video_path = str(Path(settings.paths.renders_dir) / f"{job_id}_final.mp4")
+    if not Path(video_path).exists():
+        err_msg = "❌ Error: Final video file not found on disk."
+        if message_id_to_edit:
+            await context.bot.edit_message_text(chat_id=chat_id, message_id=message_id_to_edit, text=err_msg)
+        else:
+            await context.bot.send_message(chat_id=chat_id, text=err_msg)
+        return
+
+    status_notice = f"⏳ Scheduling {platform.upper()} post for {local_display}..."
+    if message_id_to_edit:
+        await context.bot.edit_message_text(
+            chat_id=chat_id, message_id=message_id_to_edit, text=status_notice
+        )
+    else:
+        status_sent = await context.bot.send_message(chat_id=chat_id, text=status_notice)
+        message_id_to_edit = status_sent.message_id
+
+    try:
+        if platform == "youtube":
+            from src.publishers.youtube_publisher import YoutubePublisher
+
+            await job_manager.update_job_state(job_id, JobState.PUBLISHING)
+            publisher = YoutubePublisher(settings)
+            url = await publisher.upload_video(video_path, caption, publish_at=scheduled_utc)
+            sched_id = await scheduler.enqueue_post(
+                job_id=job_id,
+                platform=platform,
+                chat_id=chat_id,
+                caption=caption,
+                video_path=video_path,
+                scheduled_at_utc=scheduled_utc,
+                mode="youtube_native",
+                status="scheduled_native",
+                platform_url=url,
+            )
+            confirm_msg = (
+                f"📅 <b>YouTube Short Scheduled!</b> (Queue <code>#{sched_id}</code>)\n"
+                f"⏰ <b>Releases:</b> <code>{html.escape(local_display)}</code>\n"
+                f"🔒 Uploaded as Private via YouTube native <code>publishAt</code>\n"
+                f"🔗 {html.escape(url)}\n\n"
+                f"Use /queue anytime to inspect or manage scheduled posts."
+            )
+        else:
+            sched_id = await scheduler.enqueue_post(
+                job_id=job_id,
+                platform=platform,
+                chat_id=chat_id,
+                caption=caption,
+                video_path=video_path,
+                scheduled_at_utc=scheduled_utc,
+                mode="local_queue",
+                status="queued",
+            )
+            confirm_msg = (
+                f"📅 <b>{html.escape(platform.upper())} Post Scheduled!</b> (Queue <code>#{sched_id}</code>)\n"
+                f"⏰ <b>Will publish at:</b> <code>{html.escape(local_display)}</code>\n"
+                f"🖥️ Queued in your laptop worker — keep the bot running and it will post automatically.\n\n"
+                f"Use /queue anytime to view or cancel."
+            )
+
+        await context.bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=message_id_to_edit,
+            text=confirm_msg,
+            parse_mode="HTML",
+        )
+        await process_publishing_pipeline(chat_id, context, job_id)
+
+    except Exception as e:
+        logger.exception(f"Scheduling failed for {platform}")
+        await context.bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=message_id_to_edit,
+            text=f"❌ Failed to schedule {platform}:\n{e}",
+        )
+        await job_manager.update_job_state(job_id, JobState.WAITING_PLATFORM_SELECTION)
+
 
 async def process_platform_publish(chat_id: int, context: ContextTypes.DEFAULT_TYPE, job_id: str, platform: str, message_id_to_edit: int):
     """Uploads the video using the selected platform's publisher."""
@@ -1009,21 +1212,12 @@ async def process_caption_revision(
         else:
             raise NotImplementedError(f"Caption revision for {platform} not implemented.")
             
-        keyboard = [
-            [
-                InlineKeyboardButton("✅ Approve & Post", callback_data=f"approve-caption-{platform}_{job_id}"),
-                InlineKeyboardButton("✏️ Revise Caption", callback_data=f"revise-caption-{platform}_{job_id}")
-            ],
-            [
-                InlineKeyboardButton("🔙 Back to Platforms", callback_data=f"back-to-platforms_{job_id}")
-            ]
-        ]
-        
+        slot_footer, reply_markup = await _build_caption_review_controls(platform, job_id, settings)
         parse_mode = "HTML" if platform == "linkedin" else "Markdown"
         await status_msg.edit_text(
-            caption_text,
+            caption_text + slot_footer,
             parse_mode=parse_mode,
-            reply_markup=InlineKeyboardMarkup(keyboard)
+            reply_markup=reply_markup,
         )
         
     except Exception as e:

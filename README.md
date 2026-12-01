@@ -13,6 +13,7 @@ Send a link from YouTube, TikTok, Instagram, Facebook, or LinkedIn (or upload a 
 - **Duration-aware Editorial Agent (V2)** — Generates structured stories and word-timed scripts tailored to the source video's length using any OpenAI-compatible LLM endpoint (**Groq Cloud**, **Local Ollama**, **Gemini**, or **OpenAI**), with automatic JSON retries, model fallback, and natural-language revisions.
 - **Interactive TTS Narration** — Synthesizes voiceovers via `edge-tts` with live voice switching directly inside Telegram (`Steffan`, `Christopher`, `Michelle`, `Ryan`, `Sonia`, `William`).
 - **FFmpeg Rendering** — Mixes narration with ducked original audio, burns in dynamic captions using `brand/font.ttf`, and preserves landscape/portrait framing cleanly.
+- **Smart Publish Scheduler** — Schedule uploads to **YouTube Shorts** (native `publishAt`), **LinkedIn**, and **TikTok** at each platform's optimal peak windows (or a custom local time) with `/queue` management.
 - **Human-in-the-loop Publishing** — Generates platform-specific titles/descriptions/captions and uploads to **YouTube Shorts**, **TikTok** (Inbox/Draft API), and **LinkedIn** (personal feed via REST Videos & Posts API) only after explicit approval.
 - **SQLite Provenance Tracking** — Tracks every job, state transition, revision, and asset locally in `data/db/tech_content_agent.db`.
 
@@ -181,7 +182,7 @@ Credentials and OAuth tokens are **never stored in Git**. On a new PC, run these
 5. **Review the Script** — Click **✅ Approve** or **✏️ Revise** (and send revision instructions in chat).
 6. **Review the Voiceover** — Listen to the generated MP3, then click **✅ Approve Audio**, **✏️ Revise Audio**, or **🗣️ Change Voice**.
 7. **Review the Rendered Video** — Watch the final FFmpeg render and click **✅ Approve Video**.
-8. **Publish** — Choose **🩳 YT Shorts**, **🎵 TikTok**, or **📎 LinkedIn**, review/revise the generated platform caption, and click **✅ Approve & Post**.
+8. **Publish or Schedule** — Choose **🩳 YT Shorts**, **🎵 TikTok**, or **📎 LinkedIn**, review/revise the generated platform caption, then tap **🚀 Post Now**, **⏰ Best Time** (auto-picks the next open peak window for that platform), or **🗓️ Pick Time** (`in 2h`, `08:30`, `tomorrow 9am`, `2026-12-03 18:00`).
 
 ### Telegram Bot Commands
 
@@ -190,7 +191,8 @@ Credentials and OAuth tokens are **never stored in Git**. On a new PC, run these
 | `/start` | Verify authorization and display welcome message |
 | `/status` | Show the latest job ID, source platform, and current state |
 | `/history` | List the last 5 jobs and their states |
-| `/cancel` | Cancel an active manual-fallback input flow |
+| `/queue` | View upcoming scheduled posts across platforms with cancel buttons |
+| `/cancel` | Cancel an active manual-fallback or custom schedule input flow |
 
 ---
 
@@ -230,6 +232,7 @@ tech_content_agent/
 │   ├── database/                # SQLite schema & initialization
 │   ├── media/                   # Asset downloader, Edge TTS, media planner, FFmpeg renderer
 │   ├── publishers/              # YouTube Shorts, TikTok & LinkedIn uploaders
+│   ├── scheduler/               # Smart time-slot optimizer & SQLite publish queue worker
 │   ├── state/                   # Job state machine
 │   ├── telegram_bot/            # Bot polling, command/message/callback handlers, job manager
 │   ├── cli.py                   # CLI entry point (tca)

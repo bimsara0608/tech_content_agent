@@ -39,6 +39,23 @@ research:
   timeout_seconds: 15
   gemini_model: "gemini-2.5-flash"
 
+# --- Smart Publish Scheduler (Phase 2 Milestone 2) ---
+scheduling:
+  enabled: true
+  timezone: "Asia/Colombo"  # Override via SCHEDULE_TIMEZONE in .env
+  poll_interval_seconds: 30
+  min_gap_minutes: 120
+  platforms:
+    linkedin:
+      preferred_days: [1, 2, 3]  # 0=Mon .. 6=Sun (Tue-Thu)
+      peak_hours: ["07:30", "08:30", "12:15", "17:00"]
+    youtube:
+      preferred_days: [0, 4, 5, 6]  # Mon, Fri, Sat, Sun
+      peak_hours: ["16:30", "18:30", "20:00"]
+    tiktok:
+      preferred_days: [1, 2, 3]  # Tue-Thu
+      peak_hours: ["09:00", "14:30", "18:00"]
+
 # --- TTS Configuration ---
 tts:
   provider: "edge-tts"

@@ -30,6 +30,31 @@ logger = get_logger(__name__)
 
 SCHEMA_VERSION = 1
 
+# Phase 2 migration — idempotent scheduler table creation
+MIGRATION_PHASE2_SCHEDULER_SQL = """
+CREATE TABLE IF NOT EXISTS scheduled_posts (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id           TEXT NOT NULL REFERENCES content_jobs(id) ON DELETE CASCADE,
+    platform         TEXT NOT NULL,
+    chat_id          INTEGER NOT NULL,
+    caption_json     TEXT NOT NULL,
+    video_path       TEXT NOT NULL,
+    scheduled_at_utc TEXT NOT NULL,
+    local_display    TEXT,
+    mode             TEXT NOT NULL DEFAULT 'local_queue',
+    status           TEXT NOT NULL DEFAULT 'queued',
+    platform_url     TEXT,
+    error_message    TEXT,
+    created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    published_at     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_scheduled_posts_due
+    ON scheduled_posts(status, scheduled_at_utc);
+CREATE INDEX IF NOT EXISTS idx_scheduled_posts_job
+    ON scheduled_posts(job_id);
+"""
+
 # V2 migration — adds columns without breaking existing data
 MIGRATION_V2_SQL = """
 -- Add video duration to content_jobs (editorial agent needs this)
@@ -414,6 +439,26 @@ def run_v2_migration(db_path: str | Path) -> None:
                     raise
         conn.commit()
         logger.info("V2 migration complete")
+    finally:
+        conn.close()
+
+
+def run_phase2_migration(db_path: str | Path) -> None:
+    """
+    Apply Phase 2 scheduler tables to an existing or newly initialized database.
+    Fully idempotent (CREATE TABLE IF NOT EXISTS).
+    """
+    db_path = Path(db_path)
+    if not db_path.exists():
+        logger.warning(f"DB not found at {db_path}, skipping Phase 2 migration")
+        return
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.executescript(MIGRATION_PHASE2_SCHEDULER_SQL)
+        conn.commit()
+        logger.info("Phase 2 scheduler migration complete")
     finally:
         conn.close()
 

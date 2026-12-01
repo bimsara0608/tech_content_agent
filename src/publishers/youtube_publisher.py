@@ -3,7 +3,9 @@ YouTube Shorts Publisher.
 """
 
 import os
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
@@ -40,25 +42,44 @@ class YoutubePublisher:
             
         return build("youtube", "v3", credentials=creds)
 
-    async def upload_video(self, video_path: str, caption: YoutubeCaption) -> str:
+    async def upload_video(
+        self,
+        video_path: str,
+        caption: YoutubeCaption,
+        publish_at: Optional[datetime] = None,
+    ) -> str:
         """
         Uploads the video as a YouTube Short.
-        Returns the URL of the published video.
+        If publish_at is provided (UTC-aware or naive treated as UTC), schedules it as
+        private with YouTube's native publishAt timestamp.
+        Returns the URL of the published/scheduled video.
         """
         logger.info(f"Uploading to YouTube Shorts: {video_path}")
-        
+
         youtube = self._get_authenticated_service()
-        
+
+        status_body: dict = {
+            "privacyStatus": "public",
+            "selfDeclaredMadeForKids": False,
+        }
+        if publish_at is not None:
+            dt_utc = (
+                publish_at.replace(tzinfo=timezone.utc)
+                if publish_at.tzinfo is None
+                else publish_at.astimezone(timezone.utc)
+            )
+            publish_at_iso = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+            status_body["privacyStatus"] = "private"
+            status_body["publishAt"] = publish_at_iso
+            logger.info(f"Scheduling YouTube Short natively via publishAt={publish_at_iso}")
+
         body = {
             "snippet": {
                 "title": caption.title,
                 "description": caption.description,
-                "categoryId": "28", # 28 = Science & Technology
+                "categoryId": "28",  # 28 = Science & Technology
             },
-            "status": {
-                "privacyStatus": "public",
-                "selfDeclaredMadeForKids": False
-            }
+            "status": status_body,
         }
         
         media = MediaFileUpload(

@@ -18,7 +18,7 @@ import click
 
 from src import __version__
 from src.config import PROJECT_ROOT, ensure_directories, load_settings
-from src.database.models import init_database, verify_database
+from src.database.models import init_database, run_phase2_migration, run_v2_migration, verify_database
 from src.logger import get_logger, setup_logging
 
 logger = get_logger(__name__)
@@ -42,8 +42,10 @@ def run():
     )
     ensure_directories(settings)
 
-    # Initialize database if needed
+    # Initialize database & idempotent migrations if needed
     init_database(settings.paths.db_file)
+    run_v2_migration(settings.paths.db_file)
+    run_phase2_migration(settings.paths.db_file)
 
     logger.info(
         "Starting Tech Content Agent",
@@ -67,6 +69,8 @@ def init_db():
 
     click.echo(f"📦 Initializing database at: {settings.paths.db_file}")
     init_database(settings.paths.db_file)
+    run_v2_migration(settings.paths.db_file)
+    run_phase2_migration(settings.paths.db_file)
     click.echo("✅ Database initialized successfully!")
 
     # Verify
