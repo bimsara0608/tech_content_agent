@@ -711,7 +711,7 @@ async def test_outro_trim_duration_and_editorial_window(tmp_path):
         )
         await db.commit()
 
-    draft_55s = _LLMStorySpec(
+    draft_over = _LLMStorySpec(
         topic="Cable Climbing Robot",
         novelty="Dual-wheel tensioner",
         editorial_angle="Inspects bridge cables safely",
@@ -725,20 +725,44 @@ async def test_outro_trim_duration_and_editorial_window(tmp_path):
                 start_time=0.0,
                 end_time=55.0,
                 speaker="NARRATOR",
-                text="This cable bot climbs vertical steel stays using " + " ".join(["rollers"] * 124) + " safely.",
+                # 135 words (~55.9s) must be rejected as TOO_LONG for a 55s hard cutoff
+                text="This cable bot climbs vertical steel stays using " + " ".join(["rollers"] * 126) + " safely.",
             )
         ],
         visual_beats=[VisualBeat(start_time=0.0, end_time=55.0, description="demo")],
+    )
+    draft_tight = _LLMStorySpec(
+        topic="Cable Climbing Robot",
+        novelty="Dual-wheel tensioner",
+        editorial_angle="Inspects bridge cables safely",
+        audience="Engineers",
+        hook="This cable bot climbs 90-degree steel stays.",
+        visual_hook_banner="90-Degree Cable Inspection Robot",
+        ending_type="practical_takeaway",
+        attribution=make_attr(),
+        script=[
+            ScriptSegment(
+                start_time=0.0,
+                end_time=53.0,
+                speaker="NARRATOR",
+                # 128 words (~53.0s) fits cleanly inside 55s cutoff
+                text="This cable bot climbs vertical steel stays using " + " ".join(["rollers"] * 119) + " safely.",
+            )
+        ],
+        visual_beats=[VisualBeat(start_time=0.0, end_time=53.0, description="demo")],
     )
 
     agent = EditorialAgent(settings)
     agent.researcher.research_topic = AsyncMock(return_value=ResearchReport())
     agent.llm = AsyncMock()
-    agent.llm.generate_structured = AsyncMock(return_value=draft_55s)
+    agent.llm.generate_structured = AsyncMock(side_effect=[draft_over, draft_tight])
 
     spec = await agent.generate_draft("job-trim-1", trim_end_sec=5.0)
+    assert agent.llm.generate_structured.await_count == 2  # Tightened on attempt 2!
     assert spec.narration is not None
     assert spec.narration.target_duration_seconds == 55.0
+    assert spec.narration.estimated_duration_seconds <= 55.0
+    assert spec.narration.timing_status == "PASS"
 
     loaded, _, source_dur, target_dur, _ = await agent._get_story_spec_full("job-trim-1")
     assert loaded is not None
@@ -751,6 +775,40 @@ async def test_outro_trim_duration_and_editorial_window(tmp_path):
         raw_row = await cur.fetchone()
     assert raw_row[0] == 60.0
 
+    # Verify short explicit stop time (<20s threshold) is NOT inflated back up to 27s+
+    async with aiosqlite.connect(settings.paths.db_file) as db:
+        await db.execute(
+            "INSERT INTO content_jobs (id, source_url, source_platform, source_author, source_caption, video_duration_seconds) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("job-short-stop", "https://example.com/v3", "instagram", "Lab", "33s clip", 33.0),
+        )
+        await db.commit()
+
+    draft_15s = _LLMStorySpec(
+        topic="Compact Gripper",
+        novelty="Soft actuator",
+        editorial_angle="Delicate grasping",
+        audience="Engineers",
+        hook="This pneumatic gripper lifts raw eggs.",
+        visual_hook_banner="Soft Pneumatic Egg Gripper",
+        ending_type="practical_takeaway",
+        attribution=make_attr(),
+        script=[
+            ScriptSegment(
+                start_time=0.0,
+                end_time=14.0,
+                speaker="NARRATOR",
+                text="This pneumatic gripper lifts delicate glass optics " + " ".join(["cleanly"] * 25) + " reliably.",
+            )
+        ],
+        visual_beats=[VisualBeat(start_time=0.0, end_time=14.0, description="demo")],
+    )
+    agent.llm.generate_structured = AsyncMock(return_value=draft_15s)
+    short_spec = await agent.generate_draft("job-short-stop", stop_at_sec=15.0)
+    assert short_spec.narration is not None
+    assert short_spec.narration.target_duration_seconds == 15.0
+    assert short_spec.narration.estimated_duration_seconds <= 15.0
+
 
 @pytest.mark.asyncio
 async def test_parse_narration_end_input_and_pre_download_prompt():
@@ -760,6 +818,8 @@ async def test_parse_narration_end_input_and_pre_download_prompt():
     assert parse_narration_end_input("full video") == (0.0, None)
     assert parse_narration_end_input("55") == (0.0, 55.0)
     assert parse_narration_end_input("42s") == (0.0, 42.0)
+    assert parse_narration_end_input("0-55") == (0.0, 55.0)
+    assert parse_narration_end_input("0:00-0:55") == (0.0, 55.0)
     assert parse_narration_end_input("-5") == (5.0, None)
     assert parse_narration_end_input("-8s") == (8.0, None)
     assert parse_narration_end_input("stop 6 sec before end") == (6.0, None)
@@ -783,3 +843,125 @@ async def test_parse_narration_end_input_and_pre_download_prompt():
     assert "trimend-0_job-trim-ui" in cb_data
     assert "trimend-5_job-trim-ui" in cb_data
     assert "trimend-custom_job-trim-ui" in cb_data
+
+
+@pytest.mark.asyncio
+async def test_adapter_duration_extraction_and_audio_cutoff_pace_guard(tmp_path):
+    from src.adapters.base import parse_ytdlp_duration
+    from src.adapters.platforms.instagram import InstagramAdapter
+    from src.telegram_bot.handlers import process_audio_pipeline
+
+    assert parse_ytdlp_duration({"duration": 32.99}) == 32.99
+    assert parse_ytdlp_duration({"duration": 0}) is None
+    assert parse_ytdlp_duration({"duration": "bad"}) is None
+
+    adapter = InstagramAdapter()
+    fake_info = {
+        "title": "Swarm Defense Demo",
+        "description": "Aerial swarm test",
+        "uploader": "SwarmDefense",
+        "url": "https://cdn.example/video.mp4",
+        "duration": 32.99,
+    }
+    with patch("src.adapters.platforms.instagram.yt_dlp.YoutubeDL") as mock_ydl_cls:
+        mock_ydl_cls.return_value.__enter__.return_value.extract_info.return_value = fake_info
+        meta = await adapter.extract("https://www.instagram.com/reel/abc123/")
+    assert meta.media[0].duration_seconds == 32.99
+
+    # Audio pipeline must auto-adjust TTS pace slightly if measured audio exceeds outro cutoff
+    settings = make_settings(tmp_path)
+    async with aiosqlite.connect(settings.paths.db_file) as db:
+        await db.execute(
+            "INSERT INTO content_jobs (id, source_url, source_platform, source_author, source_caption, video_duration_seconds) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("job-aud-1", "https://example.com/v", "instagram", "Lab", "desc", 33.0),
+        )
+        await db.commit()
+
+    spec = make_spec()
+    editorial = EditorialAgent(settings)
+    await editorial._save_story_spec("job-aud-1", 1, spec, source_duration=30.0, target_output_duration=30.0, loop_count=1)
+
+    mp3_slow = tmp_path / "slow.mp3"
+    mp3_fast = tmp_path / "fast.mp3"
+    for p in (mp3_slow, mp3_fast):
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "libmp3lame", str(p)],
+            check=True,
+            capture_output=True,
+        )
+
+    fake_status_msg = MagicMock()
+    fake_status_msg.edit_text = AsyncMock()
+    fake_status_msg.delete = AsyncMock()
+    fake_audio_msg = MagicMock(message_id=77)
+
+    ctx = MagicMock()
+    ctx.bot_data = {"settings": settings}
+    ctx.application = MagicMock(bot_data={"settings": settings})
+    ctx.user_data = {f"source_media_job-aud-1": (str(tmp_path / "src.png"), "image")}
+    ctx.bot = MagicMock()
+    ctx.bot.send_message = AsyncMock(return_value=fake_status_msg)
+    ctx.bot.send_audio = AsyncMock(return_value=fake_audio_msg)
+
+    tts_calls = []
+
+    async def fake_generate_audio(self, job_id, segments, custom_voice=None, rate_override=None):
+        tts_calls.append(rate_override)
+        if rate_override is None:
+            return [{"segment_index": 0, "speaker": "NARRATOR", "text": "test", "audio_path": str(mp3_slow), "actual_duration_seconds": 31.6}]
+        return [{"segment_index": 0, "speaker": "NARRATOR", "text": "test", "audio_path": str(mp3_fast), "actual_duration_seconds": 29.5}]
+
+    with patch("src.media.tts.VoiceEngine.generate_audio", fake_generate_audio):
+        await process_audio_pipeline(12345, ctx, "job-aud-1")
+
+    assert len(tts_calls) == 2
+    assert tts_calls[0] is None
+    assert tts_calls[1] is not None and tts_calls[1].startswith("+")
+    sent_caption = ctx.bot.send_audio.await_args.kwargs["caption"]
+    assert "29.5s" in sent_caption
+    assert "30.0s cutoff" in sent_caption
+
+
+@pytest.mark.asyncio
+async def test_telegram_custom_time_button_and_message_flow(tmp_path):
+    from src.telegram_bot.callbacks import handle_callback_query
+    from src.telegram_bot.handlers import handle_message
+
+    settings = make_settings(tmp_path)
+    user_data: dict = {"pending_insight_job-e2e": "focus on actuators"}
+
+    # 1. Click "Type Exact Time" inline button
+    query = MagicMock()
+    query.data = "trimend-custom_job-e2e"
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    query.message = MagicMock(chat_id=999)
+
+    upd_cb = MagicMock(callback_query=query)
+    ctx = MagicMock()
+    ctx.user_data = user_data
+    ctx.bot_data = {"settings": settings, "authorized_users": [42]}
+
+    await handle_callback_query(upd_cb, ctx)
+    assert user_data["waiting_for_narration_end"] == "job-e2e"
+    query.edit_message_text.assert_awaited_once()
+
+    # 2. Reply with exact seconds "30" -> invokes process_editorial_draft(stop_at_sec=30.0)
+    upd_msg = MagicMock()
+    upd_msg.effective_user = MagicMock(id=42)
+    upd_msg.effective_chat = MagicMock(id=999)
+    upd_msg.message = MagicMock(text="30")
+
+    with patch("src.telegram_bot.handlers.process_editorial_draft", new_callable=AsyncMock) as mock_draft:
+        await handle_message(upd_msg, ctx)
+
+    assert "waiting_for_narration_end" not in user_data
+    mock_draft.assert_awaited_once_with(
+        999,
+        ctx,
+        "job-e2e",
+        user_insight="focus on actuators",
+        trim_end_sec=0.0,
+        stop_at_sec=30.0,
+    )

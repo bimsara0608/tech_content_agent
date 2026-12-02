@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 import yt_dlp
 
-from src.adapters.base import SourceAdapter, SourceMetadata, ExtractedMedia
+from src.adapters.base import SourceAdapter, SourceMetadata, ExtractedMedia, parse_ytdlp_duration
 from src.logger import get_logger
 
 logger = get_logger(__name__)
@@ -77,7 +77,13 @@ class YouTubeAdapter(SourceAdapter):
                 
         media = []
         if video_url:
-            media.append(ExtractedMedia(url=video_url, media_type="video"))
+            media.append(
+                ExtractedMedia(
+                    url=video_url,
+                    media_type="video",
+                    duration_seconds=parse_ytdlp_duration(info),
+                )
+            )
         elif image_url:
             media.append(ExtractedMedia(url=image_url, media_type="image"))
 

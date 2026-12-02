@@ -126,10 +126,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             
             # 6. Report back to the user
             import html
+            len_line = f"<b>Length:</b> ~{dur_hints[0]:.0f}s\n" if dur_hints else ""
             response = (
                 f"📝 <b>Extraction Successful</b>\n\n"
                 f"<b>Title:</b> {html.escape(metadata.title or 'N/A')}\n"
                 f"<b>Author:</b> {html.escape(metadata.author or 'N/A')}\n"
+                f"{len_line}"
                 f"<b>Media found:</b> {len(metadata.media)} item(s)\n\n"
                 f"<b>What should we say about this video?</b>\n"
                 f"<i>(Provide your insights, angle, or focus below. Or type 'skip' to auto-generate)</i>"
@@ -461,6 +463,20 @@ def parse_narration_end_input(raw_text: str) -> tuple[float, float | None]:
     if cleaned in {"0", "0s", "0 sec", "full", "full video", "skip", "none", "no", "end"}:
         return 0.0, None
 
+    # Explicit range like "0-55" or "0:00-0:55" -> stop at the end bound
+    range_match = re.fullmatch(
+        r"(?:\d{1,2}:\d{2}|\d+(?:\.\d+)?\s*s?)\s*(?:-|to)\s*(?:(\d{1,2}):(\d{2})|(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds?)?)",
+        cleaned,
+    )
+    if range_match:
+        if range_match.group(1) is not None:
+            total = int(range_match.group(1)) * 60 + int(range_match.group(2))
+        else:
+            total = float(range_match.group(3))
+        if total <= 0:
+            raise ValueError("End timestamp must be greater than 0.")
+        return 0.0, float(total)
+
     # Exact mm:ss timestamp -> absolute stop_at_sec
     mmss = re.fullmatch(r"(\d{1,2}):(\d{2})", cleaned)
     if mmss:
@@ -478,8 +494,8 @@ def parse_narration_end_input(raw_text: str) -> tuple[float, float | None]:
             raise ValueError("Stop timestamp must be greater than 0 seconds.")
         return 0.0, val
 
-    # Explicit negative number (e.g. "-5", "-5s") or trim phrasing -> relative trim_end_sec
-    neg_match = re.search(r"-\s*(\d+(?:\.\d+)?)", cleaned)
+    # Explicit negative number (e.g. "-5", "-5s") -> relative trim_end_sec
+    neg_match = re.search(r"(?:^|\s)-\s*(\d+(?:\.\d+)?)", cleaned)
     if neg_match:
         return float(neg_match.group(1)), None
 
@@ -621,17 +637,20 @@ async def process_editorial_draft(
         # Format draft for Telegram, including timing info
         narration = spec.narration
         trim_note = ""
+        target_label = "target"
         if stop_at_sec is not None:
             trim_note = f" [stop @{stop_at_sec:g}s]"
+            target_label = "max"
         elif trim_end_sec > 0:
             trim_note = f" [-{trim_end_sec:g}s outro]"
+            target_label = "max"
         timing_line = ""
         if narration:
             status_emoji = "✅" if narration.timing_status == "PASS" else "⚠️"
             timing_line = (
                 f"\n{status_emoji} <b>Timing:</b> {narration.word_count} words "
                 f"≈ {narration.estimated_duration_seconds:.1f}s "
-                f"(target: {narration.target_duration_seconds:.1f}s{html.escape(trim_note)})"
+                f"({target_label}: {narration.target_duration_seconds:.1f}s{html.escape(trim_note)})"
             )
         
         attr = spec.attribution
@@ -827,8 +846,41 @@ async def process_audio_pipeline(
         custom_voice = context.user_data.get(f"selected_voice_{job_id}")
         audio_results = await voice_engine.generate_audio(job_id, spec.script, custom_voice=custom_voice)
         
-        # 4. Log actual TTS duration vs target
+        # 4. Measure actual TTS duration and keep within user outro cutoff if set
         actual_tts_duration = sum(r.get("actual_duration_seconds", 0) for r in audio_results)
+        raw_video_duration = await editorial._fetch_raw_video_duration(job_id)
+        has_outro_cutoff = bool(
+            raw_video_duration and source_duration and source_duration < raw_video_duration - 0.2
+        )
+        rate_note = ""
+        if (
+            has_outro_cutoff
+            and actual_tts_duration > source_duration
+            and actual_tts_duration <= source_duration * 1.20
+        ):
+            import math
+            from pathlib import Path
+
+            bump_pct = min(20, max(3, math.ceil((actual_tts_duration / source_duration - 1.0) * 100) + 2))
+            old_paths = [r.get("audio_path") for r in audio_results if r.get("audio_path")]
+            logger.info(
+                f"TTS ({actual_tts_duration:.2f}s) exceeded outro cutoff ({source_duration:.2f}s); "
+                f"re-synthesizing at rate=+{bump_pct}% to finish before logo."
+            )
+            audio_results = await voice_engine.generate_audio(
+                job_id,
+                spec.script,
+                custom_voice=custom_voice,
+                rate_override=f"+{bump_pct}%",
+            )
+            for p in old_paths:
+                try:
+                    Path(p).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            actual_tts_duration = sum(r.get("actual_duration_seconds", 0) for r in audio_results)
+            rate_note = f" (auto +{bump_pct}% pace)"
+
         if target_output_duration:
             logger.info(
                 f"TTS duration: {actual_tts_duration:.2f}s | Target: {target_output_duration:.2f}s"
@@ -870,11 +922,25 @@ async def process_audio_pipeline(
         ]
         
         import html
+        duration_info = f"\n⏱️ <b>Measured Audio:</b> {actual_tts_duration:.1f}s{html.escape(rate_note)}"
+        if has_outro_cutoff:
+            if actual_tts_duration > source_duration + 0.15:
+                duration_info += (
+                    f" / {source_duration:.1f}s cutoff "
+                    f"(⚠️ {actual_tts_duration - source_duration:.1f}s over — click Revise Audio to trim 1 line)"
+                )
+            else:
+                duration_info += f" (fits cleanly inside {source_duration:.1f}s cutoff)"
+
         with open(merged_audio_path, 'rb') as audio_file:
             audio_msg = await context.bot.send_audio(
                 chat_id=chat_id,
                 audio=audio_file,
-                caption=f"🔊 <b>Audio Preview Ready</b>\n\nListen to the AI narration for <code>{html.escape(spec.topic)}</code>. If the pronunciation and pacing sound good, click Approve to render the final video!",
+                caption=(
+                    f"🔊 <b>Audio Preview Ready</b>{duration_info}\n\n"
+                    f"Listen to the AI narration for <code>{html.escape(spec.topic)}</code>. "
+                    f"If the pronunciation and pacing sound good, click Approve to render the final video!"
+                ),
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup(keyboard)
             )

@@ -17,7 +17,7 @@ import json
 import re
 import subprocess
 import aiosqlite
-from math import ceil
+from math import ceil, floor
 from typing import Optional
 from pydantic import BaseModel, Field
 from datetime import datetime
@@ -122,6 +122,37 @@ def resolve_effective_narration_duration(
         )
         usable = floor_sec
     return round(min(raw, usable), 2)
+
+
+def compute_word_budget(
+    target_duration: float,
+    cfg: "EditorialV2Config",
+    has_cutoff: bool = False,
+) -> tuple[int, int, Optional[int]]:
+    """
+    Calculate `(target_words, tolerance_words, max_words)`.
+
+    When `has_cutoff` is True (user trimmed an outro or set an exact stop time),
+    `target_words` aims slightly under the cutoff and `max_words` enforces a hard
+    upper cap so narration timing never spills past the cutoff onto an outro logo.
+    """
+    if not has_cutoff:
+        target_words = max(1, round(target_duration * cfg.target_wpm / 60))
+        tolerance_words = round(target_words * cfg.timing_tolerance_percent / 100)
+        return target_words, tolerance_words, None
+
+    buffer_sec = (
+        target_duration * 0.15
+        if target_duration <= 4.0
+        else min(2.0, max(1.0, target_duration * 0.05))
+    )
+    aim_duration = max(1.0, target_duration - buffer_sec)
+    hard_max_duration = max(1.0, target_duration - 0.4) if target_duration > 4.0 else aim_duration
+
+    max_words = max(1, int(floor(hard_max_duration * cfg.target_wpm / 60)))
+    target_words = min(max_words, max(1, round(aim_duration * cfg.target_wpm / 60)))
+    tolerance_words = max(1, round(target_words * cfg.timing_tolerance_percent / 100))
+    return target_words, tolerance_words, max_words
 
 
 async def get_video_duration(video_path: str) -> float:
@@ -383,6 +414,10 @@ class EditorialAgent:
 
         # 2. Get video duration & apply user outro-trim window
         raw_video_duration = await self._resolve_video_duration(job_id, video_path)
+        has_user_cutoff = bool(
+            (trim_end_sec and trim_end_sec > 0)
+            or (stop_at_sec is not None and stop_at_sec > 0)
+        )
         video_duration = resolve_effective_narration_duration(
             raw_video_duration,
             trim_end_sec=trim_end_sec,
@@ -394,15 +429,24 @@ class EditorialAgent:
             f"(trim_end={trim_end_sec:.1f}s, stop_at={stop_at_sec})"
         )
 
-        # 3. Calculate targets
-        target_duration = calculate_target_duration(video_duration, self.cfg)
-        target_words = round(target_duration * self.cfg.target_wpm / 60)
-        tolerance_words = round(target_words * self.cfg.timing_tolerance_percent / 100)
-        loop_count = calculate_loop_count(video_duration, target_duration)
+        # 3. Calculate targets (respect explicit user cutoff without short-video stretching)
+        if stop_at_sec is not None and stop_at_sec > 0:
+            target_duration = video_duration
+            loop_count = calculate_loop_count(raw_video_duration, target_duration)
+        elif trim_end_sec and trim_end_sec > 0 and raw_video_duration >= self.cfg.short_video_threshold:
+            target_duration = video_duration
+            loop_count = 1
+        else:
+            target_duration = calculate_target_duration(video_duration, self.cfg)
+            loop_count = calculate_loop_count(video_duration, target_duration)
+
+        target_words, tolerance_words, max_words = compute_word_budget(
+            target_duration, self.cfg, has_cutoff=has_user_cutoff
+        )
 
         logger.info(
             f"[Editorial V2] Target duration: {target_duration:.1f}s | "
-            f"Target words: {target_words} ± {tolerance_words} | "
+            f"Target words: {target_words} ± {tolerance_words} (max={max_words}) | "
             f"Loop count: {loop_count}"
         )
 
@@ -418,13 +462,18 @@ class EditorialAgent:
             target_duration=target_duration,
             target_words=target_words,
             tolerance_words=tolerance_words,
+            max_words=max_words,
         )
 
         # 6. Check ending quality (attempt one automatic fix if poor)
-        spec = await self._validate_and_fix_ending(spec, target_duration, target_words, tolerance_words)
+        spec = await self._validate_and_fix_ending(
+            spec, target_duration, target_words, tolerance_words, max_words=max_words
+        )
 
         # 6b. Check first-3s hook opener & normalize visual_hook_banner
-        spec = await self._validate_and_fix_hook(spec, target_words, tolerance_words)
+        spec = await self._validate_and_fix_hook(
+            spec, target_words, tolerance_words, max_words=max_words
+        )
 
         # Attach research report if non-empty
         if research_report.verified_facts or research_report.summary or research_report.official_creator_or_org:
@@ -433,7 +482,7 @@ class EditorialAgent:
         # 7. Attach Python-calculated NarrationSpec
         actual_words = count_script_words(spec.script)
         estimated_dur = estimate_duration_seconds(actual_words, self.cfg.target_wpm)
-        timing_status = self._timing_status(actual_words, target_words, tolerance_words)
+        timing_status = self._timing_status(actual_words, target_words, tolerance_words, max_words=max_words)
 
         spec.narration = NarrationSpec(
             language="en",
@@ -481,8 +530,11 @@ class EditorialAgent:
         if target_duration is None:
             target_duration = source_duration or 30.0
 
-        target_words = round(target_duration * self.cfg.target_wpm / 60)
-        tolerance_words = round(target_words * self.cfg.timing_tolerance_percent / 100)
+        raw_dur = await self._fetch_raw_video_duration(job_id)
+        has_cutoff = bool(raw_dur and target_duration < raw_dur - 0.2)
+        target_words, tolerance_words, max_words = compute_word_budget(
+            target_duration, self.cfg, has_cutoff=has_cutoff
+        )
         actual_words = count_script_words(latest_spec.script)
         estimated_dur = estimate_duration_seconds(actual_words, self.cfg.target_wpm)
 
@@ -497,15 +549,20 @@ class EditorialAgent:
             actual_words=actual_words,
             estimated_dur=estimated_dur,
             research_context=research_context,
+            max_words=max_words,
         )
 
-        spec = await self._validate_and_fix_ending(spec, target_duration, target_words, tolerance_words)
-        spec = await self._validate_and_fix_hook(spec, target_words, tolerance_words)
+        spec = await self._validate_and_fix_ending(
+            spec, target_duration, target_words, tolerance_words, max_words=max_words
+        )
+        spec = await self._validate_and_fix_hook(
+            spec, target_words, tolerance_words, max_words=max_words
+        )
         spec.research_report = latest_spec.research_report
 
         new_actual_words = count_script_words(spec.script)
         new_estimated_dur = estimate_duration_seconds(new_actual_words, self.cfg.target_wpm)
-        timing_status = self._timing_status(new_actual_words, target_words, tolerance_words)
+        timing_status = self._timing_status(new_actual_words, target_words, tolerance_words, max_words=max_words)
 
         spec.narration = NarrationSpec(
             language="en",
@@ -548,6 +605,7 @@ class EditorialAgent:
         target_words: int,
         tolerance_words: int,
         research_context: str = "",
+        max_words: Optional[int] = None,
     ) -> StorySpec:
         """Call the LLM and retry up to max_timing_revisions if timing fails."""
         system_prompt = self._build_system_prompt()
@@ -560,6 +618,7 @@ class EditorialAgent:
             target_duration=target_duration,
             target_words=target_words,
             research_context=research_context,
+            max_words=max_words,
         )
 
         last_spec = None
@@ -572,7 +631,7 @@ class EditorialAgent:
             spec = self._llm_to_storyspec(raw)
             actual_words = count_script_words(spec.script)
             estimated_dur = estimate_duration_seconds(actual_words, self.cfg.target_wpm)
-            status = self._timing_status(actual_words, target_words, tolerance_words)
+            status = self._timing_status(actual_words, target_words, tolerance_words, max_words=max_words)
 
             logger.info(
                 f"[Editorial V2] Attempt {attempt} | Words: {actual_words} | "
@@ -604,6 +663,7 @@ class EditorialAgent:
                 delta=delta,
                 user_insight=user_insight,
                 original_user_prompt=user_prompt,
+                max_words=max_words,
             )
 
         return last_spec
@@ -618,6 +678,7 @@ class EditorialAgent:
         actual_words: int,
         estimated_dur: float,
         research_context: str = "",
+        max_words: Optional[int] = None,
     ) -> StorySpec:
         """Apply user revision instructions and validate timing."""
         system_prompt = (
@@ -628,6 +689,7 @@ class EditorialAgent:
             "The narration must remain conversational, technically accurate, and never robotic."
         )
 
+        lo, hi = self._word_bounds(target_words, tolerance_words, max_words=max_words)
         current_text = "\n".join(f"- {s.speaker}: {s.text}" for s in current_spec.script)
         research_block = f"{research_context}\n\n" if research_context else ""
         user_prompt = (
@@ -636,9 +698,9 @@ class EditorialAgent:
             f"CURRENT WORD COUNT: {actual_words}\n"
             f"ESTIMATED DURATION: {estimated_dur:.1f}s\n"
             f"TARGET DURATION: {target_duration:.1f}s\n"
-            f"TARGET RANGE: {target_words - tolerance_words}–{target_words + tolerance_words} words\n\n"
+            f"TARGET RANGE: {lo}–{hi} words\n\n"
             f"USER REVISION:\n\"{revision_instructions}\"\n\n"
-            f"TASK: Incorporate the user's feedback while keeping the narration within the target word range."
+            f"TASK: Incorporate the user's feedback while keeping the narration within {lo}–{hi} words."
         )
 
         last_spec = current_spec
@@ -651,7 +713,7 @@ class EditorialAgent:
             spec = self._llm_to_storyspec(raw)
             words = count_script_words(spec.script)
             dur = estimate_duration_seconds(words, self.cfg.target_wpm)
-            status = self._timing_status(words, target_words, tolerance_words)
+            status = self._timing_status(words, target_words, tolerance_words, max_words=max_words)
 
             logger.info(
                 f"[Editorial V2] Revision attempt {attempt} | Words: {words} | Status: {status}"
@@ -677,7 +739,7 @@ class EditorialAgent:
                 f"PROBLEM: Narration is too {direction} by about {abs(words - target_words)} words.\n"
                 f"USER REVISION: \"{revision_instructions}\"\n\n"
                 f"TASK: Rewrite to incorporate the user's feedback AND bring word count to "
-                f"{target_words - tolerance_words}–{target_words + tolerance_words} words."
+                f"{lo}–{hi} words."
             )
 
         return last_spec
@@ -688,6 +750,7 @@ class EditorialAgent:
         target_duration: float,
         target_words: int,
         tolerance_words: int,
+        max_words: Optional[int] = None,
     ) -> StorySpec:
         """
         Check that the final sentence ends naturally.
@@ -714,6 +777,7 @@ class EditorialAgent:
         logger.info("[Editorial V2] Ending quality check failed, requesting fix")
 
         current_words = count_script_words(spec.script)
+        lo, hi = self._word_bounds(target_words, tolerance_words, max_words=max_words)
         system_prompt = (
             "You are a video script editor. "
             "Fix only the final sentence of the narration so it ends naturally and completely. "
@@ -724,8 +788,7 @@ class EditorialAgent:
             f"CURRENT SCRIPT:\n{full_script}\n\n"
             f"PROBLEM: The final sentence is poor:\n\"{last_text}\"\n\n"
             f"TASK: Rewrite the full script, improving only the final sentence so it concludes naturally. "
-            f"Keep total words near {current_words} (acceptable range: "
-            f"{target_words - tolerance_words}–{target_words + tolerance_words})."
+            f"Keep total words near {min(current_words, hi)} (acceptable range: {lo}–{hi} words)."
         )
 
         try:
@@ -746,6 +809,7 @@ class EditorialAgent:
         spec: StorySpec,
         target_words: int,
         tolerance_words: int,
+        max_words: Optional[int] = None,
     ) -> StorySpec:
         """
         Ensure the opening segment avoids weak generic filler and normalize the
@@ -755,6 +819,7 @@ class EditorialAgent:
             logger.info("[Editorial V3] Weak hook opener detected, requesting punchy rewrite")
             first_text = spec.script[0].text.strip()
             current_words = count_script_words(spec.script)
+            lo, hi = self._word_bounds(target_words, tolerance_words, max_words=max_words)
             full_script = "\n".join(f"- {s.speaker}: {s.text}" for s in spec.script)
             system_prompt = (
                 "You are a short-form retention editor. "
@@ -766,8 +831,8 @@ class EditorialAgent:
                 f"CURRENT SCRIPT:\n{full_script}\n\n"
                 f"WEAK OPENER: \"{first_text}\"\n\n"
                 f"TASK: Rewrite the full script replacing only the weak opener with a direct, "
-                f"high-curiosity engineering hook. Keep total words near {current_words} "
-                f"(acceptable range: {target_words - tolerance_words}–{target_words + tolerance_words})."
+                f"high-curiosity engineering hook. Keep total words near {min(current_words, hi)} "
+                f"(acceptable range: {lo}–{hi} words)."
             )
             try:
                 raw = await self.llm.generate_structured(
@@ -857,6 +922,7 @@ class EditorialAgent:
         target_duration: float,
         target_words: int,
         research_context: str = "",
+        max_words: Optional[int] = None,
     ) -> str:
         lines = []
 
@@ -869,13 +935,18 @@ class EditorialAgent:
             lines.append(research_context)
             lines.append("")
 
+        cap_note = (
+            f" (HARD CEILING: strictly <= {max_words} words so narration stops before {target_duration:.1f}s)"
+            if max_words is not None
+            else ""
+        )
         lines += [
             f"SOURCE PLATFORM: {platform}",
             f"POST UPLOADER: {author}",
             f"ORIGINAL CAPTION:\n{caption}\n",
             f"VIDEO DURATION: {video_duration:.1f} seconds",
             f"TARGET NARRATION: approximately {target_duration:.1f} seconds",
-            f"TARGET WORD COUNT: approximately {target_words} words "
+            f"TARGET WORD COUNT: approximately {target_words} words{cap_note} "
             f"(write naturally to fill this — do not count aloud)",
             f"TARGET WPM: {self.cfg.target_wpm}",
         ]
@@ -894,7 +965,9 @@ class EditorialAgent:
         delta: int,
         user_insight: Optional[str],
         original_user_prompt: str,
+        max_words: Optional[int] = None,
     ) -> str:
+        lo, hi = self._word_bounds(target_words, tolerance_words, max_words=max_words)
         current_text = "\n".join(f"- {s.speaker}: {s.text}" for s in current_script)
         lines = [
             "TIMING CORRECTION REQUIRED\n",
@@ -902,9 +975,9 @@ class EditorialAgent:
             f"CURRENT WORD COUNT: {actual_words}",
             f"ESTIMATED DURATION: {estimated_dur:.1f}s",
             f"TARGET DURATION: {target_duration:.1f}s",
-            f"TARGET RANGE: {target_words - tolerance_words}–{target_words + tolerance_words} words\n",
+            f"TARGET RANGE: {lo}–{hi} words\n",
             f"PROBLEM: Script is too {direction} by approximately {delta} words.",
-            f"TASK: Rewrite the script to bring it into the target word range "
+            f"TASK: Rewrite the script to stay strictly within {lo}–{hi} words "
             f"while preserving the story quality, attribution accuracy, and editorial angle.",
         ]
         if user_insight:
@@ -946,6 +1019,17 @@ class EditorialAgent:
                 return meta.get("title")
             except Exception:
                 return None
+
+    async def _fetch_raw_video_duration(self, job_id: str) -> Optional[float]:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                "SELECT video_duration_seconds FROM content_jobs WHERE id = ?", (job_id,)
+            )
+            row = await cursor.fetchone()
+            if row and row["video_duration_seconds"]:
+                return float(row["video_duration_seconds"])
+        return None
 
     async def _resolve_video_duration(
         self, job_id: str, video_path: Optional[str]
@@ -1160,10 +1244,26 @@ class EditorialAgent:
     # =========================================================================
 
     @staticmethod
-    def _timing_status(actual_words: int, target_words: int, tolerance: int) -> str:
-        if actual_words < target_words - tolerance:
+    def _word_bounds(
+        target_words: int,
+        tolerance: int,
+        max_words: Optional[int] = None,
+    ) -> tuple[int, int]:
+        upper = min(target_words + tolerance, max_words) if max_words is not None else (target_words + tolerance)
+        lower = min(upper, max(1, target_words - tolerance))
+        return lower, max(1, upper)
+
+    @staticmethod
+    def _timing_status(
+        actual_words: int,
+        target_words: int,
+        tolerance: int,
+        max_words: Optional[int] = None,
+    ) -> str:
+        lower, upper = EditorialAgent._word_bounds(target_words, tolerance, max_words=max_words)
+        if actual_words < lower:
             return "TOO_SHORT"
-        if actual_words > target_words + tolerance:
+        if actual_words > upper:
             return "TOO_LONG"
         return "PASS"
 

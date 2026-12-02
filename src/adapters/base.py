@@ -8,9 +8,26 @@ API for the rest of the application regardless of where the data comes from.
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Optional
+
+
+def parse_ytdlp_duration(info: Optional[dict]) -> Optional[float]:
+    """Safely extract positive finite video duration in seconds from yt-dlp info."""
+    if not isinstance(info, dict):
+        return None
+    raw = info.get("duration")
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+        if math.isfinite(val) and val > 0:
+            return val
+    except (TypeError, ValueError):
+        pass
+    return None
 
 
 @dataclass
