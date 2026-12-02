@@ -240,8 +240,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             except ValueError as err:
                 await update.message.reply_text(
                     f"⚠️ {html.escape(str(err))}\n"
-                    f"Examples: <code>5</code> (stop 5s early), <code>0:55</code> (stop at 55s), "
-                    f"or <code>0</code> (full video).",
+                    f"Examples: <code>55</code> (exact narration seconds), <code>0:55</code> (mm:ss), "
+                    f"<code>-5</code> (stop 5s before end), or <code>0</code> (full video).",
                     parse_mode="HTML",
                 )
                 return
@@ -445,19 +445,18 @@ async def restore_model_task(settings, original_model: str, delay_sec: float, bo
 
 def parse_narration_end_input(raw_text: str) -> tuple[float, float | None]:
     """
-    Parse user reply specifying how much ending outro/logo to exclude from narration timing.
+    Parse user reply specifying exact narration time or ending outro/logo trim.
 
     Returns `(trim_end_sec, stop_at_sec)`:
     - `'0'`, `'full'`, `'skip'`, `'none'` -> `(0.0, None)`
-    - `'0:55'`, `'1:10'` (`mm:ss`) -> `(0.0, 55.0)`
-    - `'at 55'`, `'@55s'` -> `(0.0, 55.0)`
-    - `'5'`, `'-5'`, `'5s'`, `'stop 5s before end'` -> `(5.0, None)`
+    - `'55'`, `'55s'`, `'0:55'`, `'at 55s'`, `'@55'` -> `(0.0, 55.0)` (exact seconds)
+    - `'-5'`, `'-5s'`, `'stop 5s before end'`, `'5s early'` -> `(5.0, None)` (trim before end)
     """
     import re
 
     cleaned = " ".join((raw_text or "").strip().lower().split())
     if not cleaned:
-        raise ValueError("Please enter a number of seconds or tap one of the buttons.")
+        raise ValueError("Please enter exact seconds (e.g. 55) or a negative trim (e.g. -5).")
 
     if cleaned in {"0", "0s", "0 sec", "full", "full video", "skip", "none", "no", "end"}:
         return 0.0, None
@@ -479,11 +478,21 @@ def parse_narration_end_input(raw_text: str) -> tuple[float, float | None]:
             raise ValueError("Stop timestamp must be greater than 0 seconds.")
         return 0.0, val
 
-    # Relative seconds before end (e.g. "5", "-5s", "stop 5s early")
-    num_match = re.search(r"-?\s*(\d+(?:\.\d+)?)", cleaned)
+    # Explicit negative number (e.g. "-5", "-5s") or trim phrasing -> relative trim_end_sec
+    neg_match = re.search(r"-\s*(\d+(?:\.\d+)?)", cleaned)
+    if neg_match:
+        return float(neg_match.group(1)), None
+
+    num_match = re.search(r"(\d+(?:\.\d+)?)", cleaned)
     if num_match:
-        val = abs(float(num_match.group(1)))
-        return val, None
+        val = float(num_match.group(1))
+        if val <= 0:
+            return 0.0, None
+        trim_keywords = ("before", "early", "trim", "cut", "outro", "logo", "minus")
+        if any(kw in cleaned for kw in trim_keywords):
+            return val, None
+        # Plain positive number -> exact narration duration / stop time in seconds
+        return 0.0, val
 
     raise ValueError(f"Could not parse '{raw_text}'.")
 
@@ -512,6 +521,7 @@ async def ask_narration_end_timing(
         [
             InlineKeyboardButton("✂️ -8s Outro", callback_data=f"trimend-8_{job_id}"),
             InlineKeyboardButton("✂️ -10s Outro", callback_data=f"trimend-10_{job_id}"),
+            InlineKeyboardButton("⌨️ Type Exact Time", callback_data=f"trimend-custom_{job_id}"),
         ],
     ]
     msg = (
@@ -519,9 +529,9 @@ async def ask_narration_end_timing(
         f"{hint_line}"
         f"Does this video end with a creator logo or outro?\n"
         f"Choose when narration should stop so it never talks over the ending logo:\n\n"
-        f"• Tap a preset button below, <b>or</b>\n"
-        f"• Reply in chat: e.g. <code>5</code> (stop 5s before end), "
-        f"<code>0:55</code> (stop at 55s), or <code>0</code> (full video)."
+        f"• Tap a preset or <b>Type Exact Time</b> below, <b>or</b>\n"
+        f"• Reply right here with exact seconds (e.g. <code>55</code> or <code>0:55</code>) "
+        f"or negative trim (e.g. <code>-5</code>)."
     )
     await context.bot.send_message(
         chat_id=chat_id,

@@ -63,6 +63,20 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     
     if action.startswith("trimend-"):
         trim_raw = action.split("-", 1)[1]
+        if trim_raw == "custom":
+            context.user_data["waiting_for_narration_end"] = job_id
+            await query.edit_message_text(
+                text=(
+                    "⌨️ <b>Custom Narration Time</b>\n\n"
+                    "Reply in chat with the exact time in seconds:\n"
+                    "• Positive seconds = exact narration length (e.g. <code>55</code> or <code>0:55</code>)\n"
+                    "• Negative seconds = trim before ending (e.g. <code>-5</code> or <code>-7s</code>)\n"
+                    "• <code>0</code> = use full video"
+                ),
+                parse_mode="HTML",
+            )
+            return
+
         try:
             trim_end_sec = float(trim_raw)
         except ValueError:

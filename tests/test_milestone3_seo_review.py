@@ -758,7 +758,9 @@ async def test_parse_narration_end_input_and_pre_download_prompt():
 
     assert parse_narration_end_input("0") == (0.0, None)
     assert parse_narration_end_input("full video") == (0.0, None)
-    assert parse_narration_end_input("5") == (5.0, None)
+    assert parse_narration_end_input("55") == (0.0, 55.0)
+    assert parse_narration_end_input("42s") == (0.0, 42.0)
+    assert parse_narration_end_input("-5") == (5.0, None)
     assert parse_narration_end_input("-8s") == (8.0, None)
     assert parse_narration_end_input("stop 6 sec before end") == (6.0, None)
     assert parse_narration_end_input("0:55") == (0.0, 55.0)
@@ -780,3 +782,4 @@ async def test_parse_narration_end_input_and_pre_download_prompt():
     cb_data = [btn.callback_data for row in kwargs["reply_markup"].inline_keyboard for btn in row]
     assert "trimend-0_job-trim-ui" in cb_data
     assert "trimend-5_job-trim-ui" in cb_data
+    assert "trimend-custom_job-trim-ui" in cb_data
