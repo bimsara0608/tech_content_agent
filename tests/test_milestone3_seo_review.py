@@ -635,3 +635,148 @@ def test_telegram_caption_preview_formatting_and_drawtext_escaping():
 
     escaped = _escape_drawtext("50% Fast, 2:1 Ratio's")
     assert escaped == "50\\% Fast\\, 2\\:1 Ratio\u2019s"
+
+
+# =============================================================================
+# 8. User-Reported Fixes: Dash Glyphs, Top Banner Fit & Pre-Download Outro Trim
+# =============================================================================
+
+
+def test_drawtext_normalizes_unsupported_dashes_and_strips_missing_glyphs():
+    from src.media.renderer import _load_font_codepoints, _normalize_drawtext
+
+    font_path = Path("brand/font.ttf").resolve()
+    codepoints = _load_font_codepoints(str(font_path))
+    assert codepoints is not None
+    assert ord("-") in codepoints
+    assert ord("\u2010") not in codepoints
+    assert ord("\u2011") not in codepoints
+
+    raw = "self\u2010driving\u2011car \u2013 3\u2014axis \u221210dB 🚀 test"
+    normalized = _normalize_drawtext(raw, supported_codepoints=codepoints)
+    assert normalized == "self-driving-car - 3-axis -10dB  test"
+    for ch in normalized:
+        assert ch == "\n" or ord(ch) in codepoints
+
+
+def test_banner_wrapping_and_fitting_prevents_horizontal_crop():
+    from src.media.renderer import _fit_text_layout, _measure_text_px
+
+    font_path = Path("brand/font.ttf").resolve()
+    long_banner = "Autonomous Quadruped Robot Climbs Industrial Stairs Without Sensors"
+
+    # Portrait 1080p canvas: must wrap onto balanced lines and fit inside 86% width including padding
+    max_w_portrait = int(1080 * 0.86)
+    box_pad = 17
+    fitted_p, size_p = _fit_text_layout(
+        long_banner,
+        font_path=font_path,
+        max_width_px=max_w_portrait,
+        target_font_size=52,
+        min_font_size=22,
+        max_lines=3,
+        box_pad_px=box_pad,
+    )
+    assert "\n" in fitted_p
+    assert _measure_text_px(fitted_p, font_path, size_p) + 2 * box_pad <= max_w_portrait
+
+    # Narrow 640x360 landscape canvas: scales down and wraps without overflowing edges
+    max_w_landscape = int(640 * 0.86)
+    fitted_l, size_l = _fit_text_layout(
+        long_banner,
+        font_path=font_path,
+        max_width_px=max_w_landscape,
+        target_font_size=32,
+        min_font_size=20,
+        max_lines=3,
+        box_pad_px=10,
+    )
+    assert _measure_text_px(fitted_l, font_path, size_l) + 20 <= max_w_landscape
+
+
+@pytest.mark.asyncio
+async def test_outro_trim_duration_and_editorial_window(tmp_path):
+    from src.agents.editorial import resolve_effective_narration_duration
+
+    assert resolve_effective_narration_duration(60.0, trim_end_sec=5.0) == 55.0
+    assert resolve_effective_narration_duration(60.0, stop_at_sec=52.5) == 52.5
+    assert resolve_effective_narration_duration(20.0, trim_end_sec=25.0) == 5.0
+
+    settings = make_settings(tmp_path)
+    async with aiosqlite.connect(settings.paths.db_file) as db:
+        await db.execute(
+            "INSERT INTO content_jobs (id, source_url, source_platform, source_author, source_caption, video_duration_seconds) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("job-trim-1", "https://example.com/v2", "instagram", "Lab", "60s clip with 5s logo", 60.0),
+        )
+        await db.commit()
+
+    draft_55s = _LLMStorySpec(
+        topic="Cable Climbing Robot",
+        novelty="Dual-wheel tensioner",
+        editorial_angle="Inspects bridge cables safely",
+        audience="Engineers",
+        hook="This cable bot climbs 90-degree steel stays.",
+        visual_hook_banner="90-Degree Cable Inspection Robot",
+        ending_type="practical_takeaway",
+        attribution=make_attr(),
+        script=[
+            ScriptSegment(
+                start_time=0.0,
+                end_time=55.0,
+                speaker="NARRATOR",
+                text="This cable bot climbs vertical steel stays using " + " ".join(["rollers"] * 124) + " safely.",
+            )
+        ],
+        visual_beats=[VisualBeat(start_time=0.0, end_time=55.0, description="demo")],
+    )
+
+    agent = EditorialAgent(settings)
+    agent.researcher.research_topic = AsyncMock(return_value=ResearchReport())
+    agent.llm = AsyncMock()
+    agent.llm.generate_structured = AsyncMock(return_value=draft_55s)
+
+    spec = await agent.generate_draft("job-trim-1", trim_end_sec=5.0)
+    assert spec.narration is not None
+    assert spec.narration.target_duration_seconds == 55.0
+
+    loaded, _, source_dur, target_dur, _ = await agent._get_story_spec_full("job-trim-1")
+    assert loaded is not None
+    assert source_dur == 55.0
+    assert target_dur == 55.0
+
+    # Verify raw source duration remains preserved on content_jobs
+    async with aiosqlite.connect(settings.paths.db_file) as db:
+        cur = await db.execute("SELECT video_duration_seconds FROM content_jobs WHERE id = ?", ("job-trim-1",))
+        raw_row = await cur.fetchone()
+    assert raw_row[0] == 60.0
+
+
+@pytest.mark.asyncio
+async def test_parse_narration_end_input_and_pre_download_prompt():
+    from src.telegram_bot.handlers import ask_narration_end_timing, parse_narration_end_input
+
+    assert parse_narration_end_input("0") == (0.0, None)
+    assert parse_narration_end_input("full video") == (0.0, None)
+    assert parse_narration_end_input("5") == (5.0, None)
+    assert parse_narration_end_input("-8s") == (8.0, None)
+    assert parse_narration_end_input("stop 6 sec before end") == (6.0, None)
+    assert parse_narration_end_input("0:55") == (0.0, 55.0)
+    assert parse_narration_end_input("1:10") == (0.0, 70.0)
+    assert parse_narration_end_input("at 48s") == (0.0, 48.0)
+
+    with pytest.raises(ValueError):
+        parse_narration_end_input("no numbers here")
+
+    ctx = MagicMock()
+    ctx.user_data = {}
+    ctx.bot = AsyncMock()
+    await ask_narration_end_timing(chat_id=12345, context=ctx, job_id="job-trim-ui", duration_hint=60.0)
+
+    assert ctx.user_data["waiting_for_narration_end"] == "job-trim-ui"
+    ctx.bot.send_message.assert_awaited_once()
+    kwargs = ctx.bot.send_message.await_args.kwargs
+    assert "60s" in kwargs["text"]
+    cb_data = [btn.callback_data for row in kwargs["reply_markup"].inline_keyboard for btn in row]
+    assert "trimend-0_job-trim-ui" in cb_data
+    assert "trimend-5_job-trim-ui" in cb_data

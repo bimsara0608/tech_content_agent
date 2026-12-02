@@ -61,7 +61,34 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     settings = context.bot_data.get("settings")
     job_manager = JobManager(settings)
     
-    if action == "approve":
+    if action.startswith("trimend-"):
+        trim_raw = action.split("-", 1)[1]
+        try:
+            trim_end_sec = float(trim_raw)
+        except ValueError:
+            trim_end_sec = 0.0
+
+        if context.user_data.get("waiting_for_narration_end") == job_id:
+            context.user_data.pop("waiting_for_narration_end", None)
+        insight = context.user_data.pop(f"pending_insight_{job_id}", None)
+        label = "Full video (no outro trim)" if trim_end_sec <= 0 else f"Stop {trim_end_sec:g}s before end"
+        await query.edit_message_text(
+            text=f"⏱️ <b>Narration Window Selected:</b> {html.escape(label)}",
+            parse_mode="HTML",
+        )
+        from src.telegram_bot.handlers import process_editorial_draft
+
+        asyncio.create_task(
+            process_editorial_draft(
+                query.message.chat_id,
+                context,
+                job_id,
+                user_insight=insight,
+                trim_end_sec=trim_end_sec,
+            )
+        )
+
+    elif action == "approve":
         # The user approved the content!
         await job_manager.update_job_state(job_id, JobState.CONTENT_APPROVED)
         

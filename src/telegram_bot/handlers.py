@@ -79,6 +79,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         context.user_data.pop("waiting_for_revision", None)
         context.user_data.pop("waiting_for_insight", None)
         context.user_data.pop("waiting_for_schedule_time", None)
+        context.user_data.pop("waiting_for_narration_end", None)
         
         await update.message.reply_text(f"🔍 Analyzing URL...\n{text}")
         
@@ -114,6 +115,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             # 5. Save the data and transition to SOURCE_READY
             await job_manager.save_extracted_metadata(job_id, metadata)
             await job_manager.update_job_state(job_id, JobState.SOURCE_READY)
+
+            dur_hints = [
+                float(m.duration_seconds)
+                for m in (metadata.media or [])
+                if getattr(m, "duration_seconds", None)
+            ]
+            if dur_hints:
+                context.user_data[f"duration_hint_{job_id}"] = dur_hints[0]
             
             # 6. Report back to the user
             import html
@@ -178,10 +187,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 # Both received, move to next state
                 await job_manager.update_job_state(active_job, JobState.SOURCE_READY)
                 context.user_data.pop("active_fallback_job")
+                context.user_data.pop(f"pending_insight_{active_job}", None)
                 await update.message.reply_text("✅ Caption and Video received! Transitioning to SOURCE_READY.")
-                
-                # Trigger the Editorial Agent
-                await process_editorial_draft(update, context, active_job)
+
+                # Ask about ending outro/logo trim BEFORE downloading & timing narration
+                await ask_narration_end_timing(
+                    update.effective_chat.id,
+                    context,
+                    active_job,
+                    duration_hint=context.user_data.get(f"duration_hint_{active_job}"),
+                )
             else:
                 await update.message.reply_text("✅ Caption saved. Now please upload the Video.")
         elif job_to_revise := context.user_data.get("waiting_for_revision"):
@@ -219,11 +234,39 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 sched_utc,
                 local_label,
             )
+        elif job_for_end := context.user_data.get("waiting_for_narration_end"):
+            try:
+                trim_end_sec, stop_at_sec = parse_narration_end_input(text)
+            except ValueError as err:
+                await update.message.reply_text(
+                    f"⚠️ {html.escape(str(err))}\n"
+                    f"Examples: <code>5</code> (stop 5s early), <code>0:55</code> (stop at 55s), "
+                    f"or <code>0</code> (full video).",
+                    parse_mode="HTML",
+                )
+                return
+
+            context.user_data.pop("waiting_for_narration_end", None)
+            insight = context.user_data.pop(f"pending_insight_{job_for_end}", None)
+            await process_editorial_draft(
+                update.effective_chat.id,
+                context,
+                job_for_end,
+                user_insight=insight,
+                trim_end_sec=trim_end_sec,
+                stop_at_sec=stop_at_sec,
+            )
         elif job_for_insight := context.user_data.get("waiting_for_insight"):
-            # The user provided their insight!
+            # Store insight, then ask about outro/logo trim before downloading video
             context.user_data.pop("waiting_for_insight")
             insight = None if text.strip().lower() == "skip" else text.strip()
-            await process_editorial_draft(update, context, job_for_insight, user_insight=insight)
+            context.user_data[f"pending_insight_{job_for_insight}"] = insight
+            await ask_narration_end_timing(
+                update.effective_chat.id,
+                context,
+                job_for_insight,
+                duration_hint=context.user_data.get(f"duration_hint_{job_for_insight}"),
+            )
         else:
             await update.message.reply_text("I only understand URLs right now. Please paste a link!")
 
@@ -246,6 +289,8 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if needs.get("video"):
         # The file_id is a unique identifier on Telegram's servers that we can use to download it later
         file_id = update.message.video.file_id
+        if getattr(update.message.video, "duration", None):
+            context.user_data[f"duration_hint_{active_job}"] = float(update.message.video.duration)
         logger.info(f"Received fallback video for Job {active_job}. File ID: {file_id}")
         
         settings = context.bot_data.get("settings")
@@ -259,10 +304,16 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         if not needs.get("caption"):
             await job_manager.update_job_state(active_job, JobState.SOURCE_READY)
             context.user_data.pop("active_fallback_job")
+            context.user_data.pop(f"pending_insight_{active_job}", None)
             await update.message.reply_text("✅ Video and Caption received! Transitioning to SOURCE_READY.")
-            
-            # Trigger the Editorial Agent
-            await process_editorial_draft(update, context, active_job)
+
+            # Ask about ending outro/logo trim BEFORE downloading & timing narration
+            await ask_narration_end_timing(
+                update.effective_chat.id,
+                context,
+                active_job,
+                duration_hint=context.user_data.get(f"duration_hint_{active_job}"),
+            )
         else:
             await update.message.reply_text("✅ Video saved. Now please paste the Caption text.")
 
@@ -317,6 +368,7 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     active_job = context.user_data.pop("active_fallback_job", None)
     context.user_data.pop("fallback_needs", None)
     sched_pending = context.user_data.pop("waiting_for_schedule_time", None)
+    end_pending = context.user_data.pop("waiting_for_narration_end", None)
 
     if active_job:
         settings = context.bot_data.get("settings")
@@ -329,6 +381,9 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await update.message.reply_text(f"🚫 Cancelled manual fallback for job `{active_job[-8:]}`.", parse_mode="Markdown")
     elif sched_pending:
         await update.message.reply_text("🚫 Cancelled custom schedule input.")
+    elif end_pending:
+        context.user_data.pop(f"pending_insight_{end_pending}", None)
+        await update.message.reply_text("🚫 Cancelled narration timing selection.")
     else:
         await update.message.reply_text("Nothing to cancel right now!")
 
@@ -388,11 +443,101 @@ async def restore_model_task(settings, original_model: str, delay_sec: float, bo
     except Exception as e:
         logger.error(f"Failed to send restore notification: {e}")
 
+def parse_narration_end_input(raw_text: str) -> tuple[float, float | None]:
+    """
+    Parse user reply specifying how much ending outro/logo to exclude from narration timing.
+
+    Returns `(trim_end_sec, stop_at_sec)`:
+    - `'0'`, `'full'`, `'skip'`, `'none'` -> `(0.0, None)`
+    - `'0:55'`, `'1:10'` (`mm:ss`) -> `(0.0, 55.0)`
+    - `'at 55'`, `'@55s'` -> `(0.0, 55.0)`
+    - `'5'`, `'-5'`, `'5s'`, `'stop 5s before end'` -> `(5.0, None)`
+    """
+    import re
+
+    cleaned = " ".join((raw_text or "").strip().lower().split())
+    if not cleaned:
+        raise ValueError("Please enter a number of seconds or tap one of the buttons.")
+
+    if cleaned in {"0", "0s", "0 sec", "full", "full video", "skip", "none", "no", "end"}:
+        return 0.0, None
+
+    # Exact mm:ss timestamp -> absolute stop_at_sec
+    mmss = re.fullmatch(r"(\d{1,2}):(\d{2})", cleaned)
+    if mmss:
+        mins, secs = int(mmss.group(1)), int(mmss.group(2))
+        total = mins * 60 + secs
+        if total <= 0:
+            raise ValueError("Timestamp must be greater than 0:00.")
+        return 0.0, float(total)
+
+    # Explicit `@55` / `at 55s` -> absolute stop_at_sec
+    at_match = re.search(r"(?:^@|\bat\s+)(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds?)?\b", cleaned)
+    if at_match:
+        val = float(at_match.group(1))
+        if val <= 0:
+            raise ValueError("Stop timestamp must be greater than 0 seconds.")
+        return 0.0, val
+
+    # Relative seconds before end (e.g. "5", "-5s", "stop 5s early")
+    num_match = re.search(r"-?\s*(\d+(?:\.\d+)?)", cleaned)
+    if num_match:
+        val = abs(float(num_match.group(1)))
+        return val, None
+
+    raise ValueError(f"Could not parse '{raw_text}'.")
+
+
+async def ask_narration_end_timing(
+    chat_id: int,
+    context: ContextTypes.DEFAULT_TYPE,
+    job_id: str,
+    duration_hint: float | None = None,
+) -> None:
+    """Ask the user whether to trim an ending outro/logo window before downloading & timing narration."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+    context.user_data["waiting_for_narration_end"] = job_id
+    hint_line = (
+        f"📏 <b>Detected video length:</b> ~{duration_hint:.0f}s\n\n"
+        if duration_hint and duration_hint > 0
+        else ""
+    )
+    keyboard = [
+        [
+            InlineKeyboardButton("🎬 Full Video (0s)", callback_data=f"trimend-0_{job_id}"),
+            InlineKeyboardButton("✂️ -3s Outro", callback_data=f"trimend-3_{job_id}"),
+            InlineKeyboardButton("✂️ -5s Outro", callback_data=f"trimend-5_{job_id}"),
+        ],
+        [
+            InlineKeyboardButton("✂️ -8s Outro", callback_data=f"trimend-8_{job_id}"),
+            InlineKeyboardButton("✂️ -10s Outro", callback_data=f"trimend-10_{job_id}"),
+        ],
+    ]
+    msg = (
+        f"⏱️ <b>Narration Window (Logo / Outro Trim)</b>\n\n"
+        f"{hint_line}"
+        f"Does this video end with a creator logo or outro?\n"
+        f"Choose when narration should stop so it never talks over the ending logo:\n\n"
+        f"• Tap a preset button below, <b>or</b>\n"
+        f"• Reply in chat: e.g. <code>5</code> (stop 5s before end), "
+        f"<code>0:55</code> (stop at 55s), or <code>0</code> (full video)."
+    )
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=msg,
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+    )
+
+
 async def process_editorial_draft(
-    update: Update,
+    chat_id: int,
     context: ContextTypes.DEFAULT_TYPE,
     job_id: str,
     user_insight: str = None,
+    trim_end_sec: float = 0.0,
+    stop_at_sec: float | None = None,
 ) -> None:
     """Helper function to trigger the Editorial Agent and send the draft to the user."""
     from src.agents.editorial import EditorialAgent
@@ -405,8 +550,10 @@ async def process_editorial_draft(
     job_manager = JobManager(settings)
     editorial = EditorialAgent(settings)
     
-    status_msg = await update.message.reply_text(
-        "⬇️ **Downloading source video to measure duration...**", parse_mode="Markdown"
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text="⬇️ **Downloading source video to measure duration...**",
+        parse_mode="Markdown",
     )
     
     try:
@@ -422,11 +569,15 @@ async def process_editorial_draft(
             parse_mode="Markdown",
         )
         
-        # Step B: Generate draft (duration-aware)
+        # Step B: Generate draft (duration-aware, honoring user's outro trim window)
         from src.agents.llm_client import RateLimitFallbackError
         try:
             spec = await editorial.generate_draft(
-                job_id, user_insight=user_insight, video_path=source_media_path
+                job_id,
+                user_insight=user_insight,
+                video_path=source_media_path,
+                trim_end_sec=trim_end_sec,
+                stop_at_sec=stop_at_sec,
             )
         except RateLimitFallbackError as fallback_err:
             original_model = settings.llm_api.model
@@ -447,7 +598,11 @@ async def process_editorial_draft(
             
             # Retry generation with fallback model
             spec = await editorial.generate_draft(
-                job_id, user_insight=user_insight, video_path=source_media_path
+                job_id,
+                user_insight=user_insight,
+                video_path=source_media_path,
+                trim_end_sec=trim_end_sec,
+                stop_at_sec=stop_at_sec,
             )
         
         # Transition state
@@ -455,13 +610,18 @@ async def process_editorial_draft(
         
         # Format draft for Telegram, including timing info
         narration = spec.narration
+        trim_note = ""
+        if stop_at_sec is not None:
+            trim_note = f" [stop @{stop_at_sec:g}s]"
+        elif trim_end_sec > 0:
+            trim_note = f" [-{trim_end_sec:g}s outro]"
         timing_line = ""
         if narration:
             status_emoji = "✅" if narration.timing_status == "PASS" else "⚠️"
             timing_line = (
                 f"\n{status_emoji} <b>Timing:</b> {narration.word_count} words "
                 f"≈ {narration.estimated_duration_seconds:.1f}s "
-                f"(target: {narration.target_duration_seconds:.1f}s)"
+                f"(target: {narration.target_duration_seconds:.1f}s{html.escape(trim_note)})"
             )
         
         attr = spec.attribution

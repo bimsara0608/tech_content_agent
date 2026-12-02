@@ -18,7 +18,9 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import struct
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 
 from src.logger import get_logger
@@ -32,16 +34,206 @@ logger = get_logger(__name__)
 _LOUDNORM_FILTER = "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000"
 _MAX_VOL_RE = re.compile(r"max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", re.IGNORECASE)
 
+# Normalize unsupported/exotic Unicode punctuation (especially LLMs emitting U+2010/U+2011)
+# cleanly to standard ASCII glyphs that TrueType fonts reliably support.
+_TEXT_NORMALIZE_TABLE = str.maketrans({
+    "\u2010": "-",   # Hyphen (missing in Arial Bold -> would draw box)
+    "\u2011": "-",   # Non-breaking hyphen (missing in Arial Bold -> would draw box)
+    "\u2012": "-",   # Figure dash
+    "\u2013": "-",   # En dash
+    "\u2014": "-",   # Em dash
+    "\u2015": "-",   # Horizontal bar
+    "\u2212": "-",   # Minus sign
+    "\u2043": "-",   # Hyphen bullet
+    "\ufe63": "-",   # Small hyphen-minus
+    "\uff0d": "-",   # Fullwidth hyphen-minus
+    "\u2022": "-",   # Bullet
+    "\u00ad": "",    # Soft hyphen
+    "\u200b": "",    # Zero-width space
+    "\u200c": "",    # Zero-width non-joiner
+    "\u200d": "",    # Zero-width joiner
+    "\ufeff": "",    # BOM / zero-width NBSP
+    "\r": "",        # CR (can render as box in drawtext)
+    "\u00a0": " ",   # Non-breaking space
+    "\u2009": " ",   # Thin space
+    "\u202f": " ",   # Narrow no-break space
+    "\u2026": "...", # Ellipsis
+    "\u2018": "\u2019",
+    "\u201c": '"',
+    "\u201d": '"',
+})
 
-def _escape_drawtext(text: str) -> str:
-    """Escape characters that have special meaning inside FFmpeg drawtext values."""
+
+@lru_cache(maxsize=8)
+def _load_font_codepoints(font_path_str: str) -> frozenset[int] | None:
+    """Parse TrueType cmap table to collect supported Unicode codepoints for a font file."""
+    try:
+        data = Path(font_path_str).read_bytes()
+        num_tables = struct.unpack(">H", data[4:6])[0]
+        cmap_data = None
+        for i in range(num_tables):
+            off = 12 + i * 16
+            tag = data[off : off + 4].decode("latin1", errors="ignore")
+            if tag == "cmap":
+                t_off, t_len = struct.unpack(">II", data[off + 8 : off + 16])
+                cmap_data = data[t_off : t_off + t_len]
+                break
+        if not cmap_data:
+            return None
+
+        n_sub = struct.unpack(">H", cmap_data[2:4])[0]
+        codepoints: set[int] = set()
+        for i in range(n_sub):
+            _, _, sub_off = struct.unpack(">HHI", cmap_data[4 + i * 8 : 12 + i * 8])
+            if sub_off + 2 > len(cmap_data):
+                continue
+            sub_fmt = struct.unpack(">H", cmap_data[sub_off : sub_off + 2])[0]
+            if sub_fmt == 4 and sub_off + 8 <= len(cmap_data):
+                seg_count = struct.unpack(">H", cmap_data[sub_off + 6 : sub_off + 8])[0] // 2
+                end_off = sub_off + 14
+                start_off = end_off + 2 * seg_count + 2
+                if start_off + 2 * seg_count <= len(cmap_data):
+                    end_codes = struct.unpack(f">{seg_count}H", cmap_data[end_off : end_off + 2 * seg_count])
+                    start_codes = struct.unpack(f">{seg_count}H", cmap_data[start_off : start_off + 2 * seg_count])
+                    for s, e in zip(start_codes, end_codes):
+                        if s != 0xFFFF:
+                            codepoints.update(range(s, e + 1))
+            elif sub_fmt == 12 and sub_off + 16 <= len(cmap_data):
+                n_groups = struct.unpack(">I", cmap_data[sub_off + 12 : sub_off + 16])[0]
+                for g in range(n_groups):
+                    g_off = sub_off + 16 + g * 12
+                    if g_off + 12 <= len(cmap_data):
+                        s, e, _ = struct.unpack(">III", cmap_data[g_off : g_off + 12])
+                        codepoints.update(range(s, e + 1))
+        return frozenset(codepoints) if codepoints else None
+    except Exception:
+        return None
+
+
+def _normalize_drawtext(text: str, supported_codepoints: frozenset[int] | None = None) -> str:
+    """Replace unsupported Unicode punctuation with ASCII equivalents and strip missing glyphs."""
+    cleaned = (text or "").translate(_TEXT_NORMALIZE_TABLE)
+    if supported_codepoints:
+        cleaned = "".join(
+            ch for ch in cleaned if ch == "\n" or ord(ch) in supported_codepoints
+        )
+    return cleaned
+
+
+def _escape_drawtext(text: str, supported_codepoints: frozenset[int] | None = None) -> str:
+    """Normalize unsupported glyphs and escape FFmpeg drawtext filter characters."""
+    normalized = _normalize_drawtext(text, supported_codepoints=supported_codepoints)
+    apostrophe = (
+        "\u2019"
+        if (supported_codepoints is None or ord("\u2019") in supported_codepoints)
+        else ""
+    )
     return (
-        text.replace("\\", "\\\\")
-        .replace("'", "\u2019")
+        normalized.replace("\\", "\\\\")
+        .replace("'", apostrophe)
         .replace(":", "\\:")
         .replace("%", "\\%")
         .replace(",", "\\,")
     )
+
+
+def _measure_text_px(text: str, font_path: Path, font_size: int) -> int:
+    """Measure the maximum pixel line width of multi-line text for a given TTF size."""
+    lines = text.splitlines() or [text]
+    try:
+        from PIL import ImageFont
+
+        font = ImageFont.truetype(str(font_path), font_size)
+        widths = []
+        for line in lines:
+            bbox = font.getbbox(line)
+            widths.append((bbox[2] - bbox[0]) if bbox else 0)
+        return max(widths) if widths else 0
+    except Exception:
+        longest = max((len(line) for line in lines), default=len(text))
+        return int(longest * font_size * 0.62)
+
+
+def _wrap_balanced(text: str, target_lines: int) -> str:
+    """Wrap words evenly across `target_lines` lines so edges don't look ragged."""
+    words = " ".join((text or "").split()).split()
+    if len(words) <= 1 or target_lines <= 1:
+        return " ".join(words)
+    if target_lines == 2:
+        best_split = 1
+        best_max_len = float("inf")
+        for i in range(1, len(words)):
+            left = " ".join(words[:i])
+            right = " ".join(words[i:])
+            score = max(len(left), len(right))
+            if score < best_max_len:
+                best_max_len = score
+                best_split = i
+        return " ".join(words[:best_split]) + "\n" + " ".join(words[best_split:])
+
+    # 3+ lines: target evenly distributed character lengths per line
+    total_chars = sum(len(w) for w in words) + max(0, len(words) - 1)
+    line_limit = max(1, (total_chars + target_lines - 1) // target_lines)
+    lines: list[str] = []
+    cur: list[str] = []
+    for word in words:
+        candidate = " ".join(cur + [word])
+        if cur and len(candidate) > line_limit and len(lines) + 1 < target_lines:
+            lines.append(" ".join(cur))
+            cur = [word]
+        else:
+            cur.append(word)
+    if cur:
+        lines.append(" ".join(cur))
+    return "\n".join(lines)
+
+
+def _fit_text_layout(
+    text: str,
+    font_path: Path,
+    max_width_px: int,
+    target_font_size: int,
+    min_font_size: int = 24,
+    max_lines: int = 2,
+    box_pad_px: int = 0,
+    preserve_existing_breaks: bool = False,
+) -> tuple[str, int]:
+    """
+    Wrap and scale text so its rendered width fits cleanly inside `max_width_px`
+    including any surrounding box border padding.
+    """
+    avail_px = max(120, max_width_px - 2 * box_pad_px)
+    single_line = " ".join((text or "").split())
+    if not single_line:
+        return "", target_font_size
+
+    candidates = [text.strip()] if (preserve_existing_breaks and "\n" in text) else []
+    if len(single_line.split()) <= 3:
+        candidates.append(single_line)
+    else:
+        candidates.extend([single_line, _wrap_balanced(single_line, 2)])
+        if max_lines >= 3:
+            candidates.append(_wrap_balanced(single_line, 3))
+    if preserve_existing_breaks and _wrap_balanced(single_line, 2) not in candidates:
+        candidates.append(_wrap_balanced(single_line, 2))
+
+    # Deduplicate candidate layouts while keeping preference order
+    unique_candidates: list[str] = []
+    for c in candidates:
+        if c and c not in unique_candidates:
+            unique_candidates.append(c)
+
+    for size in range(target_font_size, min_font_size - 1, -2):
+        for layout in unique_candidates:
+            if _measure_text_px(layout, font_path, size) <= avail_px:
+                return layout, size
+
+    # Last resort for narrow resolutions: use widest-split layout and shrink down to 16px
+    fallback_layout = _wrap_balanced(single_line, max(2, min(max_lines, len(single_line.split()))))
+    for size in range(min_font_size - 2, 15, -2):
+        if _measure_text_px(fallback_layout, font_path, size) <= avail_px:
+            return fallback_layout, size
+    return fallback_layout, 16
 
 
 class VideoRenderer:
@@ -95,56 +287,86 @@ class VideoRenderer:
         # ── Step 2: Build DrawText filter chain for captions ─────────────────
         # On Windows, the fontfile path inside filtergraph needs colons escaped
         font_file_escaped = self.font_path.absolute().as_posix().replace(":", "\\:")
+        supported_codepoints = _load_font_codepoints(str(self.font_path.resolve()))
 
-        # For portrait (h≈1920): 64px. For landscape (h≈1080): 64px equivalent.
-        # We can't use conditionals inside filtergraph at this stage so we compute
-        # a fixed pixel value based on what the actual output resolution will be.
+        # Compute exact canvas output dimensions after orientation normalization
         is_landscape_pre = (
             plan.source_width > 0
             and plan.source_height > 0
             and plan.source_width > plan.source_height
         )
         if is_landscape_pre:
-            # Landscape output height = source height (no scaling applied)
-            font_size = max(48, plan.source_height // 17)  # ≈64px for 1080p
+            out_w = max(2, (plan.source_width // 2) * 2)
+            out_h = max(2, (plan.source_height // 2) * 2)
+            font_size = min(max(24, out_h // 17), max(24, out_w // 18))
         else:
-            # Portrait output height = 1920px after normalization
+            out_w, out_h = 1080, 1920
             font_size = 64
 
         drawtext_filters = []
 
-        # First-3s high-contrast visual hook banner at top safe zone
+        # First-3s high-contrast visual hook banner at top safe zone (auto-wrapped & fitted)
         if self.settings.video.enable_visual_hook and (plan.visual_hook_banner or "").strip():
-            hook_text = _escape_drawtext(plan.visual_hook_banner.strip())
-            hook_dur = min(
-                float(self.settings.video.visual_hook_duration_sec),
-                max(0.5, float(plan.total_duration_sec or 2.5)),
+            raw_banner = _normalize_drawtext(
+                plan.visual_hook_banner.strip(),
+                supported_codepoints=supported_codepoints,
             )
-            hook_font_size = max(44, font_size - 10)
-            hook_filter = (
-                f"drawtext=fontfile='{font_file_escaped}':"
-                f"text='{hook_text}':"
-                f"fontcolor=white:"
-                f"fontsize={hook_font_size}:"
-                f"bordercolor=black:"
-                f"borderw=3:"
-                f"box=1:"
-                f"boxcolor=black@0.72:"
-                f"boxborderw=18:"
-                f"x='(w-text_w)/2':"
-                f"y='(h*0.14)':"
-                f"enable='between(t,0,{hook_dur:.2f})'"
-            )
-            drawtext_filters.append(hook_filter)
+            if raw_banner:
+                initial_hook_size = max(28, min(52, font_size - 10 if font_size >= 40 else font_size))
+                box_pad = max(10, initial_hook_size // 3)
+                fitted_banner, hook_font_size = _fit_text_layout(
+                    raw_banner,
+                    font_path=self.font_path,
+                    max_width_px=int(out_w * 0.86),
+                    target_font_size=initial_hook_size,
+                    min_font_size=22,
+                    max_lines=3,
+                    box_pad_px=box_pad,
+                )
+                hook_text = _escape_drawtext(fitted_banner, supported_codepoints=supported_codepoints)
+                hook_dur = min(
+                    float(self.settings.video.visual_hook_duration_sec),
+                    max(0.5, float(plan.total_duration_sec or 2.5)),
+                )
+                box_pad = max(10, hook_font_size // 3)
+                y_expr = "(h*0.06)" if is_landscape_pre else "(h*0.11)"
+                hook_filter = (
+                    f"drawtext=fontfile='{font_file_escaped}':"
+                    f"text='{hook_text}':"
+                    f"fontcolor=white:"
+                    f"fontsize={hook_font_size}:"
+                    f"bordercolor=black:"
+                    f"borderw=3:"
+                    f"box=1:"
+                    f"boxcolor=black@0.72:"
+                    f"boxborderw={box_pad}:"
+                    f"line_spacing=8:"
+                    f"x='(w-text_w)/2':"
+                    f"y='{y_expr}':"
+                    f"text_align=M+C:"
+                    f"enable='between(t,0,{hook_dur:.2f})'"
+                )
+                drawtext_filters.append(hook_filter)
 
+        cue_max_w = int(out_w * 0.88)
         for cue in plan.cues:
-            safe_text = _escape_drawtext(cue.text)
+            norm_cue = _normalize_drawtext(cue.text, supported_codepoints=supported_codepoints)
+            fitted_cue, cue_font_size = _fit_text_layout(
+                norm_cue,
+                font_path=self.font_path,
+                max_width_px=cue_max_w,
+                target_font_size=font_size,
+                min_font_size=20,
+                max_lines=3,
+                preserve_existing_breaks=True,
+            )
+            safe_text = _escape_drawtext(fitted_cue, supported_codepoints=supported_codepoints)
             enable_expr = f"between(t,{cue.start_time_sec},{cue.end_time_sec})"
             f_str = (
                 f"drawtext=fontfile='{font_file_escaped}':"
                 f"text='{safe_text}':"
                 f"fontcolor=white:"
-                f"fontsize={font_size}:"
+                f"fontsize={cue_font_size}:"
                 f"bordercolor=black:"
                 f"borderw=4:"
                 f"x='(w-text_w)/2':"

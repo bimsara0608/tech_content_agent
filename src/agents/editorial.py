@@ -90,6 +90,40 @@ def calculate_loop_count(source_duration: float, target_output_duration: float) 
     return max(1, ceil(target_output_duration / source_duration))
 
 
+def resolve_effective_narration_duration(
+    raw_video_duration: float,
+    trim_end_sec: float = 0.0,
+    stop_at_sec: Optional[float] = None,
+) -> float:
+    """
+    Compute the usable video duration for narration timing after excluding
+    an ending outro/logo window.
+
+    - If `stop_at_sec` is specified (> 0), cap narration window at `min(raw, stop_at_sec)`.
+    - Otherwise if `trim_end_sec` > 0, subtract it from `raw_video_duration`.
+    - Ensures a positive floor so aggressive trim inputs don't produce <= 0s.
+    """
+    raw = max(0.0, float(raw_video_duration))
+    if raw <= 0.0:
+        return 0.0
+
+    if stop_at_sec is not None and float(stop_at_sec) > 0:
+        usable = min(raw, float(stop_at_sec))
+    elif trim_end_sec and float(trim_end_sec) > 0:
+        usable = raw - float(trim_end_sec)
+    else:
+        usable = raw
+
+    floor_sec = min(raw, 5.0) if raw >= 5.0 else raw
+    if usable < floor_sec:
+        logger.warning(
+            f"[Editorial V2] Outro trim ({trim_end_sec=}, {stop_at_sec=}) leaves {usable:.1f}s "
+            f"for {raw:.1f}s clip; clamping to {floor_sec:.1f}s"
+        )
+        usable = floor_sec
+    return round(min(raw, usable), 2)
+
+
 async def get_video_duration(video_path: str) -> float:
     """
     Use ffprobe to measure the duration of a video file in seconds.
@@ -316,13 +350,15 @@ class EditorialAgent:
         job_id: str,
         user_insight: Optional[str] = None,
         video_path: Optional[str] = None,
+        trim_end_sec: float = 0.0,
+        stop_at_sec: Optional[float] = None,
     ) -> StorySpec:
         """
         Generate a V2 StorySpec for the given job.
 
         Pipeline:
           1. Fetch source metadata from DB
-          2. Determine video duration (from video_path or DB)
+          2. Determine video duration (from video_path or DB) and subtract outro logo trim
           3. Calculate target duration and word count
           4. Generate narration via LLM
           5. Validate timing in Python (auto-revise up to max_timing_revisions)
@@ -345,9 +381,18 @@ class EditorialAgent:
         )
         research_context = research_report.to_prompt_block()
 
-        # 2. Get video duration
-        video_duration = await self._resolve_video_duration(job_id, video_path)
-        logger.info(f"[Editorial V2] Video duration: {video_duration:.1f}s")
+        # 2. Get video duration & apply user outro-trim window
+        raw_video_duration = await self._resolve_video_duration(job_id, video_path)
+        video_duration = resolve_effective_narration_duration(
+            raw_video_duration,
+            trim_end_sec=trim_end_sec,
+            stop_at_sec=stop_at_sec,
+        )
+        logger.info(
+            f"[Editorial V2] Video duration: {raw_video_duration:.1f}s | "
+            f"Narration window: {video_duration:.1f}s "
+            f"(trim_end={trim_end_sec:.1f}s, stop_at={stop_at_sec})"
+        )
 
         # 3. Calculate targets
         target_duration = calculate_target_duration(video_duration, self.cfg)
@@ -399,7 +444,7 @@ class EditorialAgent:
             timing_status=timing_status,
         )
 
-        # 8. Save to DB
+        # 8. Save to DB (persist usable window on story_spec so revisions/audio preserve it)
         await self._save_story_spec(
             job_id=job_id,
             version=1,
@@ -408,7 +453,7 @@ class EditorialAgent:
             target_output_duration=target_duration,
             loop_count=loop_count,
         )
-        await self._save_video_duration(job_id, video_duration)
+        await self._save_video_duration(job_id, raw_video_duration)
 
         logger.info(
             f"[Editorial V2] Draft complete | Words: {actual_words} | "
