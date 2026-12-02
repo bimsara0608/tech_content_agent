@@ -483,6 +483,7 @@ async def test_linkedin_publisher_posts_first_comment_non_fatally(tmp_path):
             return _resp(200, {}, headers={"ETag": "etag-1"})
 
     pub = LinkedinPublisher(settings)
+    pub.comment_settle_delay_sec = 0.0
     pub._load_credentials = MagicMock(return_value=("tok", "urn:li:person:user123"))
     cap = LinkedinCaption(
         title="Gearless Micro Actuator",
@@ -493,11 +494,101 @@ async def test_linkedin_publisher_posts_first_comment_non_fatally(tmp_path):
     with patch("src.publishers.linkedin_publisher.httpx.AsyncClient", FakeClient):
         url = await pub.publish(str(video_file), cap)
 
-    # Post must still succeed even though /comments returned 403
+    # Post must still succeed even though both REST and v2 /comments returned 403
     assert url == "https://www.linkedin.com/feed/update/urn:li:share:999/"
-    assert any("/socialActions/urn%3Ali%3Ashare%3A999/comments" in u for u in posted_urls)
+    assert pub.last_comment_posted is False
+    status_html = pub.format_comment_status_html(cap)
+    assert "skipped" in status_html
+    assert "https://instagram.com/reel/abc" in status_html
+    assert any("/rest/socialActions/urn%3Ali%3Ashare%3A999/comments" in u for u in posted_urls)
+    assert any("/v2/socialActions/urn%3Ali%3Ashare%3A999/comments" in u for u in posted_urls)
     assert posted_comment_payloads[0]["actor"] == "urn:li:person:user123"
     assert "Original source" in posted_comment_payloads[0]["message"]["text"]
+
+
+@pytest.mark.asyncio
+async def test_linkedin_publisher_falls_back_to_v2_comments_on_rest_403(tmp_path):
+    settings = make_settings(tmp_path)
+    video_file = tmp_path / "li2.mp4"
+    video_file.write_bytes(b"xyz" * 100)
+
+    def _resp(status, json_data=None, headers=None, text="ok"):
+        r = MagicMock()
+        r.status_code = status
+        r.is_success = 200 <= status < 300
+        r.json.return_value = json_data or {}
+        r.headers = headers or {}
+        r.text = text
+        return r
+
+    v2_calls = 0
+    seen_urls: list[str] = []
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, **kw):
+            if "userinfo" in url:
+                return _resp(200, {"sub": "user123"})
+            return _resp(200, {"status": "AVAILABLE"})
+
+        async def post(self, url, **kw):
+            nonlocal v2_calls
+            seen_urls.append(url)
+            if "initializeUpload" in url:
+                return _resp(
+                    200,
+                    {
+                        "value": {
+                            "video": "urn:li:video:1",
+                            "uploadToken": "ut",
+                            "uploadInstructions": [
+                                {"uploadUrl": "https://upload.example/p1", "firstByte": 0, "lastByte": 299}
+                            ],
+                        }
+                    },
+                )
+            if "finalizeUpload" in url:
+                return _resp(200, {})
+            if url.endswith("/rest/posts"):
+                return _resp(201, {}, headers={"x-restli-id": "urn:li:ugcPost:7533855"})
+            if "/rest/socialActions/" in url:
+                return _resp(403, {}, text="partnerApiSocialActions requires Community Management")
+            if "/v2/socialActions/" in url:
+                v2_calls += 1
+                if v2_calls == 1:
+                    return _resp(404, {}, text="Propagating URN")
+                return _resp(201, {"id": "comment-1"})
+            return _resp(200, {})
+
+        async def put(self, url, **kw):
+            return _resp(200, {}, headers={"ETag": "etag-1"})
+
+    pub = LinkedinPublisher(settings)
+    pub.comment_settle_delay_sec = 0.0
+    pub._load_credentials = MagicMock(return_value=("tok", "urn:li:person:user123"))
+    cap = LinkedinCaption(
+        title="Swarm Drone Barrier",
+        commentary="Summary.\nCredit: Swarm Defense\n#Robotics",
+        first_comment="Source: https://www.instagram.com/reel/abc/",
+    )
+
+    with patch("src.publishers.linkedin_publisher.httpx.AsyncClient", FakeClient):
+        url = await pub.publish(str(video_file), cap)
+
+    assert url == "https://www.linkedin.com/feed/update/urn:li:ugcPost:7533855/"
+    assert pub.last_comment_posted is True
+    assert pub.last_comment_error is None
+    assert "posted automatically" in pub.format_comment_status_html(cap)
+    assert any("/v2/socialActions/urn%3Ali%3AugcPost%3A7533855/comments" in u for u in seen_urls)
+    assert v2_calls == 2
 
 
 # =============================================================================

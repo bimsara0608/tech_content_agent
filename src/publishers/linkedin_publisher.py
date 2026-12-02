@@ -8,12 +8,14 @@ to upload and publish videos to a personal LinkedIn profile (urn:li:person:...).
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import os
 import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Optional
 
 import httpx
 
@@ -39,6 +41,9 @@ class LinkedinPublisher:
         self.config_dir = Path("config")
         self.token_path = self.config_dir / "linkedin_token.json"
         self.client_secret_path = self.config_dir / "linkedin_client_secret.json"
+        self.comment_settle_delay_sec: float = 2.0
+        self.last_comment_posted: Optional[bool] = None
+        self.last_comment_error: Optional[str] = None
 
     def _load_credentials(self) -> tuple[str, str]:
         """Return (access_token, person_urn) from config/linkedin_token.json or .env."""
@@ -123,6 +128,8 @@ class LinkedinPublisher:
 
     async def publish(self, video_path: str, caption: LinkedinCaption) -> str:
         """Upload video and publish a post to the authenticated personal LinkedIn profile."""
+        self.last_comment_posted = None
+        self.last_comment_error = None
         access_token, cached_urn = self._load_credentials()
         file_size = os.path.getsize(video_path)
         api_version = _linkedin_api_version()
@@ -280,26 +287,97 @@ class LinkedinPublisher:
         post_id: str,
         comment_text: str,
     ) -> bool:
-        """Post an optional first comment on the newly published post without failing publication."""
+        """
+        Post an optional first comment on the newly published post without failing publication.
+
+        Tries versioned `/rest/socialActions/.../comments` first (Community Management API),
+        then automatically falls back to `/v2/socialActions/.../comments` which works with
+        standard `w_member_social` Share-on-LinkedIn tokens, with a short settle delay for URN
+        propagation.
+        """
         encoded_post = urllib.parse.quote(post_id, safe="")
-        comment_url = f"https://api.linkedin.com/rest/socialActions/{encoded_post}/comments"
+        text_body = comment_text[:1250]
+        full_payload = {
+            "actor": person_urn,
+            "object": post_id,
+            "message": {"text": text_body},
+        }
+        v2_headers = {
+            "Authorization": rest_headers.get("Authorization", ""),
+            "X-Restli-Protocol-Version": "2.0.0",
+            "Content-Type": "application/json",
+        }
+
+        if self.comment_settle_delay_sec > 0:
+            await asyncio.sleep(self.comment_settle_delay_sec)
+
+        attempts: list[tuple[str, dict[str, str], dict]] = [
+            (
+                f"https://api.linkedin.com/rest/socialActions/{encoded_post}/comments",
+                rest_headers,
+                full_payload,
+            ),
+            (
+                f"https://api.linkedin.com/v2/socialActions/{encoded_post}/comments",
+                v2_headers,
+                full_payload,
+            ),
+        ]
+
+        last_err: str | None = None
         try:
-            resp = await client.post(
-                comment_url,
-                headers=rest_headers,
-                json={
-                    "actor": person_urn,
-                    "object": post_id,
-                    "message": {"text": comment_text[:1250]},
-                },
-            )
-            if not resp.is_success:
-                logger.warning(
-                    f"LinkedIn auto first-comment skipped ({resp.status_code}): {resp.text}"
-                )
-                return False
-            logger.info(f"Posted LinkedIn first comment on {post_id}")
-            return True
+            for idx, (url, headers, payload) in enumerate(attempts):
+                resp = await client.post(url, headers=headers, json=payload)
+                if resp.is_success:
+                    logger.info(f"Posted LinkedIn first comment on {post_id} via {url}")
+                    self.last_comment_posted = True
+                    self.last_comment_error = None
+                    return True
+
+                last_err = f"HTTP {resp.status_code}: {resp.text[:160]}"
+                logger.warning(f"LinkedIn comment attempt {idx + 1} failed ({url}): {last_err}")
+
+                # Newly created ugcPost URNs can take 2-3s to replicate to socialActions
+                if resp.status_code == 404 and "/v2/" in url:
+                    if self.comment_settle_delay_sec > 0:
+                        await asyncio.sleep(self.comment_settle_delay_sec + 1.0)
+                    retry_resp = await client.post(url, headers=headers, json=payload)
+                    if retry_resp.is_success:
+                        logger.info(f"Posted LinkedIn first comment on retry via {url}")
+                        self.last_comment_posted = True
+                        self.last_comment_error = None
+                        return True
+                    last_err = f"HTTP {retry_resp.status_code}: {retry_resp.text[:160]}"
+                elif resp.status_code == 400 and "/v2/" in url:
+                    # Some v2 UGC comment paths reject redundant 'object' field
+                    minimal_payload = {"actor": person_urn, "message": {"text": text_body}}
+                    retry_resp = await client.post(url, headers=headers, json=minimal_payload)
+                    if retry_resp.is_success:
+                        logger.info(f"Posted LinkedIn first comment (no object) via {url}")
+                        self.last_comment_posted = True
+                        self.last_comment_error = None
+                        return True
+                    last_err = f"HTTP {retry_resp.status_code}: {retry_resp.text[:160]}"
+
+            self.last_comment_posted = False
+            self.last_comment_error = last_err or "Unknown LinkedIn comment error"
+            return False
         except Exception as exc:
+            self.last_comment_posted = False
+            self.last_comment_error = str(exc)[:160]
             logger.warning(f"LinkedIn auto first-comment error (non-fatal): {exc}")
             return False
+
+    def format_comment_status_html(self, caption: LinkedinCaption) -> str:
+        """Return an honest HTML status snippet for Telegram post confirmations."""
+        first_comment = (getattr(caption, "first_comment", None) or "").strip()
+        if not first_comment or self.last_comment_posted is None:
+            return ""
+        if self.last_comment_posted:
+            return "\n💬 First comment posted automatically."
+        err_note = f" ({html.escape(self.last_comment_error)})" if self.last_comment_error else ""
+        return (
+            f"\n⚠️ <b>Auto first comment skipped</b>{err_note}\n"
+            f"<b>Tap to copy first comment:</b>\n"
+            f"<pre>{html.escape(first_comment)}</pre>"
+        )

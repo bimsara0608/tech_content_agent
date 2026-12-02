@@ -1453,11 +1453,7 @@ async def process_platform_publish(chat_id: int, context: ContextTypes.DEFAULT_T
             from src.publishers.linkedin_publisher import LinkedinPublisher
             publisher = LinkedinPublisher(settings)
             url = await publisher.publish(video_path, caption)
-            has_fc = bool(
-                settings.publishing.linkedin.auto_first_comment
-                and (getattr(caption, "first_comment", None) or "").strip()
-            )
-            fc_note = "\n💬 First comment posted automatically (if comment permission granted)." if has_fc else ""
+            fc_note = publisher.format_comment_status_html(caption)
             success_msg = f"✅ <b>Posted to LinkedIn!</b>{fc_note}\n🔗 {html.escape(url)}"
         else:
             success_msg = f"⚠️ Platform {html.escape(platform)} upload not implemented."

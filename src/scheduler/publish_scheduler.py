@@ -500,6 +500,7 @@ class PublishScheduler:
                     raise FileNotFoundError(f"Video file missing: {video_path}")
 
                 caption = deserialize_caption(platform, row["caption_json"])
+                self._last_publish_note = ""
                 url = await self._publish_item(platform, video_path, caption)
                 done_str = datetime.now(timezone.utc).strftime(UTC_FMT)
 
@@ -546,7 +547,10 @@ class PublishScheduler:
             return await TiktokPublisher(self.settings).publish(video_path, caption)
         if platform == "linkedin":
             from src.publishers.linkedin_publisher import LinkedinPublisher
-            return await LinkedinPublisher(self.settings).publish(video_path, caption)
+            pub = LinkedinPublisher(self.settings)
+            url = await pub.publish(video_path, caption)
+            self._last_publish_note = pub.format_comment_status_html(caption)
+            return url
         raise NotImplementedError(f"Scheduled publishing not supported for '{platform}'")
 
     async def _notify_success(
@@ -576,9 +580,10 @@ class PublishScheduler:
                         f"<b>Tap to copy caption:</b>\n<pre>{safe_cap}</pre>"
                     )
             else:
+                extra_note = getattr(self, "_last_publish_note", "") or ""
                 msg = (
                     f"⏰✅ <b>Scheduled {html.escape(platform.capitalize())} Post Published!</b>\n"
-                    f"Job: <code>{html.escape(job_id[-8:])}</code>\n"
+                    f"Job: <code>{html.escape(job_id[-8:])}</code>{extra_note}\n"
                     f"🔗 {html.escape(url)}"
                 )
             await bot.send_message(chat_id=chat_id, text=msg, parse_mode="HTML")
