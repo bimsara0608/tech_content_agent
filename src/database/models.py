@@ -55,6 +55,36 @@ CREATE INDEX IF NOT EXISTS idx_scheduled_posts_job
     ON scheduled_posts(job_id);
 """
 
+# Phase 2 Milestone 4 migration — analytics checkpoints + optimizer cache
+MIGRATION_PHASE2_ANALYTICS_SQL = """
+CREATE TABLE IF NOT EXISTS analytics_tasks (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    publication_id    INTEGER NOT NULL REFERENCES publications(id) ON DELETE CASCADE,
+    job_id            TEXT NOT NULL REFERENCES content_jobs(id) ON DELETE CASCADE,
+    platform          TEXT NOT NULL,
+    checkpoint_label  TEXT NOT NULL,
+    checkpoint_hours  INTEGER NOT NULL,
+    due_at_utc        TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'pending',
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    last_error        TEXT,
+    completed_at      TEXT,
+    created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    UNIQUE(publication_id, checkpoint_label)
+);
+
+CREATE INDEX IF NOT EXISTS idx_analytics_tasks_due
+    ON analytics_tasks(status, due_at_utc);
+CREATE INDEX IF NOT EXISTS idx_analytics_tasks_job
+    ON analytics_tasks(job_id);
+
+CREATE TABLE IF NOT EXISTS agent_metadata (
+    key         TEXT PRIMARY KEY,
+    value_json  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+"""
+
 # V2 migration — adds columns without breaking existing data
 MIGRATION_V2_SQL = """
 -- Add video duration to content_jobs (editorial agent needs this)
@@ -453,7 +483,7 @@ def run_v2_migration(db_path: str | Path) -> None:
 
 def run_phase2_migration(db_path: str | Path) -> None:
     """
-    Apply Phase 2 scheduler tables and Milestone 3 editorial columns
+    Apply Phase 2 scheduler, analytics, and Milestone 3 editorial schema updates
     to an existing or newly initialized database. Fully idempotent.
     """
     db_path = Path(db_path)
@@ -465,6 +495,7 @@ def run_phase2_migration(db_path: str | Path) -> None:
     try:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(MIGRATION_PHASE2_SCHEDULER_SQL)
+        conn.executescript(MIGRATION_PHASE2_ANALYTICS_SQL)
         _apply_alter_statements(
             conn,
             [

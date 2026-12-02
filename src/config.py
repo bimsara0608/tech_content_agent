@@ -284,6 +284,20 @@ class JobsConfig(BaseModel):
     auto_archive_after_days: int = 30
 
 
+class AnalyticsConfig(BaseModel):
+    """Analytics ingestion and self-improving optimization loop configuration."""
+    enabled: bool = True
+    poll_interval_seconds: int = 300
+    youtube_checkpoints_hours: list[int] = Field(default_factory=lambda: [6, 24, 72, 168])
+    tiktok_checkpoints_hours: list[int] = Field(default_factory=lambda: [6, 24, 72, 168])
+    linkedin_checkin_hours: list[int] = Field(default_factory=lambda: [24, 72])
+    weekly_digest_enabled: bool = True
+    weekly_digest_day: int = 0  # 0 = Monday in local timezone
+    weekly_digest_hour: int = 9
+    min_samples_for_feedback: int = 3
+    inject_learnings_into_prompts: bool = True
+
+
 class LLMSettings(BaseModel):
     """Configuration for the LLM API (OpenAI compatible)."""
     base_url: str = "https://api.groq.com/openai/v1"
@@ -313,12 +327,14 @@ class Settings(BaseModel):
     publishing: PublishingConfig = Field(default_factory=PublishingConfig)
     review: ReviewConfig = Field(default_factory=ReviewConfig)
     jobs: JobsConfig = Field(default_factory=JobsConfig)
+    analytics: AnalyticsConfig = Field(default_factory=AnalyticsConfig)
 
     # --- Secrets (loaded from .env) ---
     telegram_bot_token: str = ""
     ollama_host: str = "http://ollama:11434"
     ollama_model: str = ""
     youtube_client_secrets_file: str = "client_secrets.json"
+    youtube_api_key: str = ""
     linkedin_client_id: str = ""
     linkedin_client_secret: str = ""
     linkedin_access_token: str = ""
@@ -356,6 +372,8 @@ def _load_env_secrets() -> dict[str, Any]:
         secrets["ollama_model"] = model
     if yt_secrets := os.getenv("YOUTUBE_CLIENT_SECRETS_FILE"):
         secrets["youtube_client_secrets_file"] = yt_secrets
+    if yt_api_key := os.getenv("YOUTUBE_API_KEY"):
+        secrets["youtube_api_key"] = yt_api_key
     if li_id := os.getenv("LINKEDIN_CLIENT_ID"):
         secrets["linkedin_client_id"] = li_id
     if li_secret := os.getenv("LINKEDIN_CLIENT_SECRET"):

@@ -15,6 +15,7 @@ Send a link from YouTube, TikTok, Instagram, Facebook, or LinkedIn (or upload a 
 - **FFmpeg Rendering & Loudnorm** — Mixes narration with ducked original audio, normalizes loudness to `-14 LUFS` (`loudnorm`), burns in dynamic captions and 2.5s top hook banners using `brand/font.ttf`, and preserves landscape/portrait framing cleanly.
 - **Automated QA Review Engine (`src/review/`)** — Executes Gates A–D (source integrity, editorial originality/anti-hype check, `ffprobe` SAR/resolution + `volumedetect` loudness check, and platform compliance) before presenting the video preview.
 - **Smart Publish Scheduler & SEO Publishers** — Generates front-loaded SEO titles + search tags for **YouTube Shorts** (`publishAt`), zero-link bodies + automatic first comment links for **LinkedIn**, and configurable **TikTok** `inbox` or `direct` mode, with `/queue` management.
+- **Analytics Ingestion & Self-Improving Loop (`src/analytics/`, `src/agents/optimizer.py`)** — Tracks checkpoint analytics (`T+6h`, `T+24h`, `T+72h`, `T+7d`), sends 1-tap LinkedIn metric check-ins (`/logstats`), delivers weekly Monday digests (`/analytics`), and feeds top-performing hooks/timings back into future prompts.
 - **Human-in-the-loop Publishing** — Uploads to **YouTube Shorts**, **TikTok**, and **LinkedIn** only after explicit approval.
 - **SQLite Provenance Tracking** — Tracks every job, state transition, revision, and asset locally in `data/db/tech_content_agent.db`.
 
@@ -193,7 +194,9 @@ Credentials and OAuth tokens are **never stored in Git**. On a new PC, run these
 | `/status` | Show the latest job ID, source platform, and current state |
 | `/history` | List the last 5 jobs and their states |
 | `/queue` | View upcoming scheduled posts across platforms with cancel buttons |
-| `/cancel` | Cancel an active manual-fallback or custom schedule input flow |
+| `/analytics` | View performance digest, platform stats, and learned optimization rules |
+| `/logstats` | Log LinkedIn post impressions, reactions, and comments manually |
+| `/cancel` | Cancel an active manual-fallback, schedule, or metrics input flow |
 
 ---
 

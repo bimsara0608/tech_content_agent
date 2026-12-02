@@ -215,3 +215,16 @@ jobs:
   max_concurrent: 1  # Single user, process one at a time
   retention_days: -1  # -1 = keep forever
   auto_archive_after_days: 30
+
+# --- Analytics & Strategy Optimizer (Phase 2 Milestone 4) ---
+analytics:
+  enabled: true
+  poll_interval_seconds: 300
+  youtube_checkpoints_hours: [6, 24, 72, 168]   # T+6h, T+24h, T+72h, T+7d
+  tiktok_checkpoints_hours: [6, 24, 72, 168]
+  linkedin_checkin_hours: [24, 72]              # 1-tap Telegram check-in prompts
+  weekly_digest_enabled: true
+  weekly_digest_day: 0                          # 0 = Monday (in scheduling.timezone)
+  weekly_digest_hour: 9                         # 09:00 local time
+  min_samples_for_feedback: 3
+  inject_learnings_into_prompts: true

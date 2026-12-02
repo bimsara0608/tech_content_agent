@@ -412,6 +412,20 @@ class EditorialAgent:
         )
         research_context = research_report.to_prompt_block()
 
+        # 1c. Inject performance learnings from StrategyOptimizer (non-fatal)
+        try:
+            from src.agents.optimizer import StrategyOptimizerAgent
+
+            feedback_block = StrategyOptimizerAgent(self.settings).get_prompt_feedback_block()
+            if feedback_block:
+                research_context = (
+                    f"{research_context}\n\n{feedback_block}".strip()
+                    if research_context
+                    else feedback_block
+                )
+        except Exception as exc:
+            logger.debug(f"[Editorial V2] Optimizer feedback skipped: {exc}")
+
         # 2. Get video duration & apply user outro-trim window
         raw_video_duration = await self._resolve_video_duration(job_id, video_path)
         has_user_cutoff = bool(

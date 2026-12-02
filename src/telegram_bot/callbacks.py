@@ -270,6 +270,73 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 parse_mode="HTML",
             )
 
+    elif action.startswith("logstats-"):
+        pub_id = int(action.split("-", 1)[1])
+        task_id = int(job_id) if job_id.isdigit() and int(job_id) > 0 else None
+        context.user_data["waiting_for_linkedin_metrics"] = (pub_id, task_id)
+        await query.edit_message_text(
+            text=(
+                f"📝 <b>Logging LinkedIn Stats for Publication #{pub_id}</b>\n\n"
+                "Reply in chat with: <code>impressions reactions comments</code>\n"
+                "Example: <code>40000 320 28</code> or <code>12.5k 180 14</code>"
+            ),
+            parse_mode="HTML",
+        )
+
+    elif action.startswith("skipstats-"):
+        task_id = int(action.split("-", 1)[1])
+        from src.analytics import AnalyticsCollector
+
+        await AnalyticsCollector(settings)._mark_task_status(
+            task_id, "skipped", error="Skipped by user"
+        )
+        await query.edit_message_text("⏭️ Skipped LinkedIn analytics check-in for this checkpoint.")
+
+    elif action == "syncyt":
+        from src.analytics import AnalyticsCollector
+        from src.telegram_bot.handlers import build_analytics_response
+
+        await query.edit_message_text("🔄 Syncing YouTube Shorts metrics...")
+        collector = AnalyticsCollector(settings)
+        await collector.backfill_from_scheduled_posts()
+        res = await collector.sync_youtube_publications()
+        note = (
+            f"✅ <b>YouTube Sync Complete:</b> {res['synced']} updated, "
+            f"{res['skipped']} skipped, {res['failed']} failed."
+        )
+        digest_html, keyboard = await build_analytics_response(settings, use_llm=False, header_note=note)
+        await query.edit_message_text(
+            text=digest_html,
+            parse_mode="HTML",
+            reply_markup=keyboard,
+            disable_web_page_preview=True,
+        )
+
+    elif action == "aiopt":
+        from src.telegram_bot.handlers import build_analytics_response
+
+        await query.edit_message_text("🧠 Generating AI strategy rules from your metrics...")
+        digest_html, keyboard = await build_analytics_response(
+            settings,
+            use_llm=True,
+            header_note="🧠 <b>AI Strategy Synthesis Updated</b>",
+        )
+        await query.edit_message_text(
+            text=digest_html,
+            parse_mode="HTML",
+            reply_markup=keyboard,
+            disable_web_page_preview=True,
+        )
+
+    elif action == "listli":
+        from src.telegram_bot.handlers import build_logstats_prompt_payload
+
+        msg, keyboard = await build_logstats_prompt_payload(settings, context.user_data, limit=5)
+        if not msg:
+            await query.edit_message_text("📭 No published LinkedIn posts found yet.")
+        else:
+            await query.edit_message_text(msg, parse_mode="HTML", reply_markup=keyboard)
+
     elif action.startswith("revise-caption-"):
         platform = action.split("-")[2]
         context.user_data.pop("waiting_for_schedule_time", None)

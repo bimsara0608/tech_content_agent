@@ -16,7 +16,10 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 
-SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
+]
 
 
 def setup_youtube():
@@ -34,15 +37,23 @@ def setup_youtube():
         print("\nPlease download it from Google Cloud Console and place it there.")
         return
 
-    # If a valid token already exists, we're done
+    # If a valid token already exists WITH all required scopes, we're done
     creds = None
     if token_path.exists():
         creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
 
-    if creds and creds.valid:
-        print("\n✅ You are already authenticated! Token is valid.")
+    granted_scopes = set(getattr(creds, "scopes", None) or [])
+    has_required_scopes = bool(creds and set(SCOPES).issubset(granted_scopes))
+
+    if creds and creds.valid and has_required_scopes:
+        print("\n✅ You are already authenticated! Token and scopes are valid.")
         print(f"   Token file: {token_path.absolute()}")
         return
+
+    if creds and not has_required_scopes:
+        print("\n🔄 Existing YouTube token is missing analytics read permission (youtube.readonly).")
+        print("   Re-authorizing in browser to grant both youtube.upload and youtube.readonly...")
+        creds = None
 
     # Refresh if expired; fall back to full OAuth if refresh token is revoked/expired
     if creds and creds.expired and creds.refresh_token:

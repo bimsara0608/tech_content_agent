@@ -437,7 +437,7 @@ class PublishScheduler:
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             nat_cur = await db.execute(
-                "SELECT id, job_id, chat_id, platform_url FROM scheduled_posts "
+                "SELECT id, job_id, chat_id, caption_json, scheduled_at_utc, platform_url FROM scheduled_posts "
                 "WHERE status = 'scheduled_native' AND scheduled_at_utc <= ?",
                 (now_str,),
             )
@@ -451,6 +451,20 @@ class PublishScheduler:
                 await db.commit()
 
         for nat in native_due:
+            try:
+                from src.analytics import AnalyticsCollector
+
+                await AnalyticsCollector(self.settings).record_publication(
+                    job_id=nat["job_id"],
+                    platform="youtube",
+                    platform_url=nat.get("platform_url"),
+                    caption=nat.get("caption_json"),
+                    published_at_utc=nat.get("scheduled_at_utc") or now_str,
+                    privacy_status="public",
+                )
+            except Exception as e:
+                logger.warning(f"Failed to sync analytics publication record for native YouTube post: {e}")
+
             if bot is not None:
                 try:
                     await bot.send_message(
@@ -510,6 +524,20 @@ class PublishScheduler:
                         (url, done_str, sched_id),
                     )
                     await db.commit()
+
+                try:
+                    from src.analytics import AnalyticsCollector
+
+                    await AnalyticsCollector(self.settings).record_publication(
+                        job_id=job_id,
+                        platform=platform,
+                        platform_url=url,
+                        caption=caption,
+                        published_at_utc=done_str,
+                        privacy_status="public",
+                    )
+                except Exception as exc:
+                    logger.warning(f"Failed to record analytics publication for scheduled #{sched_id}: {exc}")
 
                 if bot is not None:
                     await self._notify_success(bot, chat_id, job_id, platform, url, caption, row["local_display"])

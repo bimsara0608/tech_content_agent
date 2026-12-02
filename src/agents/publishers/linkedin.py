@@ -171,6 +171,18 @@ class LinkedinCaptionAgent:
         )
         visuals_text = "; ".join(vb.description for vb in spec.visual_beats) if spec.visual_beats else "N/A"
 
+        feedback_section = ""
+        try:
+            from src.agents.optimizer import StrategyOptimizerAgent
+
+            feedback_block = StrategyOptimizerAgent(self.settings).get_prompt_feedback_block(
+                platform="linkedin"
+            )
+            if feedback_block:
+                feedback_section = f"\n\n{feedback_block}"
+        except Exception as exc:
+            logger.debug(f"LinkedIn optimizer feedback skipped: {exc}")
+
         user_prompt = (
             f"Verified Attribution (TOP PRIORITY FOR CREDIT):\n{attribution_context}\n\n"
             f"Source Title (from owner metadata, if any):\n{source_title or 'N/A'}\n\n"
@@ -182,6 +194,7 @@ class LinkedinCaptionAgent:
             f"Target Audience: {spec.audience}\n"
             f"Visuals Shown: {visuals_text}\n\n"
             f"Voiceover Script:\n{script_text}"
+            f"{feedback_section}"
         )
         caption = await self.llm.generate_structured(
             system_prompt=system_prompt,

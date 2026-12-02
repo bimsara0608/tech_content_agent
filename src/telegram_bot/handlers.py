@@ -43,7 +43,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "👋 Welcome to Tech Content Agent!\n\n"
         "I am your personal AI video production & publishing assistant.\n"
         "Paste a link from Facebook, Instagram, LinkedIn, TikTok, or YouTube to start.\n"
-        "Commands: /status · /history · /queue · /cancel"
+        "Commands: /status · /history · /queue · /analytics · /logstats · /cancel"
     )
     await update.message.reply_text(welcome_message)
 
@@ -80,6 +80,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         context.user_data.pop("waiting_for_insight", None)
         context.user_data.pop("waiting_for_schedule_time", None)
         context.user_data.pop("waiting_for_narration_end", None)
+        context.user_data.pop("waiting_for_linkedin_metrics", None)
         
         await update.message.reply_text(f"🔍 Analyzing URL...\n{text}")
         
@@ -269,6 +270,29 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 job_for_insight,
                 duration_hint=context.user_data.get(f"duration_hint_{job_for_insight}"),
             )
+        elif li_target := context.user_data.get("waiting_for_linkedin_metrics"):
+            pub_id, task_id = li_target
+            from src.analytics import AnalyticsCollector
+
+            collector = AnalyticsCollector(settings)
+            try:
+                metrics = await collector.record_manual_linkedin_metrics(
+                    publication_id=pub_id,
+                    raw_reply=text,
+                    task_id=task_id,
+                )
+            except ValueError as err:
+                await update.message.reply_text(
+                    f"⚠️ {html.escape(str(err))}\n<i>(Or send /cancel to abort.)</i>",
+                    parse_mode="HTML",
+                )
+                return
+
+            context.user_data.pop("waiting_for_linkedin_metrics", None)
+            await update.message.reply_text(
+                _format_saved_linkedin_metrics_html(pub_id, metrics),
+                parse_mode="HTML",
+            )
         else:
             await update.message.reply_text("I only understand URLs right now. Please paste a link!")
 
@@ -371,6 +395,7 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     context.user_data.pop("fallback_needs", None)
     sched_pending = context.user_data.pop("waiting_for_schedule_time", None)
     end_pending = context.user_data.pop("waiting_for_narration_end", None)
+    li_metrics_pending = context.user_data.pop("waiting_for_linkedin_metrics", None)
 
     if active_job:
         settings = context.bot_data.get("settings")
@@ -386,6 +411,8 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     elif end_pending:
         context.user_data.pop(f"pending_insight_{end_pending}", None)
         await update.message.reply_text("🚫 Cancelled narration timing selection.")
+    elif li_metrics_pending:
+        await update.message.reply_text("🚫 Cancelled LinkedIn metrics entry.")
     else:
         await update.message.reply_text("Nothing to cancel right now!")
 
@@ -429,6 +456,132 @@ async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
     )
+
+
+async def build_analytics_response(
+    settings,
+    use_llm: bool = False,
+    header_note: str | None = None,
+):
+    """Build the formatted analytics digest HTML and action buttons cleanly."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from src.analytics import AnalyticsCollector
+    from src.agents.optimizer import StrategyOptimizerAgent
+
+    collector = AnalyticsCollector(settings)
+    await collector.backfill_from_scheduled_posts()
+    optimizer = StrategyOptimizerAgent(settings)
+    report = await optimizer.analyze_performance(use_llm=use_llm)
+    digest_html = optimizer.format_telegram_digest(report)
+    if header_note:
+        digest_html = f"{header_note}\n\n{digest_html}"
+
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🔄 Sync YouTube Stats", callback_data="syncyt_0"),
+            InlineKeyboardButton("📝 Log LinkedIn Stats", callback_data="listli_0"),
+        ],
+        [
+            InlineKeyboardButton("🧠 Refresh AI Insights", callback_data="aiopt_0"),
+        ],
+    ])
+    return digest_html, keyboard
+
+
+async def analytics_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Display post-publication analytics and learned optimization rules."""
+    user_id = update.effective_user.id
+    authorized_users: list[int] = context.bot_data.get("authorized_users", [])
+    if user_id not in authorized_users:
+        return
+
+    settings = context.bot_data.get("settings")
+    digest_html, keyboard = await build_analytics_response(settings, use_llm=False)
+    await update.message.reply_text(
+        digest_html,
+        parse_mode="HTML",
+        reply_markup=keyboard,
+        disable_web_page_preview=True,
+    )
+
+
+def _format_saved_linkedin_metrics_html(pub_id: int, metrics: dict) -> str:
+    """Format confirmation HTML after saving manual LinkedIn post statistics."""
+    return (
+        f"✅ <b>Saved LinkedIn Metrics</b> (#{pub_id} — {html.escape(metrics['title'][:70])})\n"
+        f"👁 Impressions: <code>{metrics['views']:,}</code> | "
+        f"👍 Reactions: <code>{metrics['likes']:,}</code> | "
+        f"💬 Comments: <code>{metrics['comments']:,}</code>\n\n"
+        f"Use /analytics anytime to view insights & optimization rules."
+    )
+
+
+async def build_logstats_prompt_payload(settings, user_data: dict, limit: int = 5):
+    """Build the `/logstats` post picker HTML and inline keyboard."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from src.analytics import AnalyticsCollector
+
+    collector = AnalyticsCollector(settings)
+    await collector.backfill_from_scheduled_posts()
+    pubs = await collector.get_recent_linkedin_publications(limit=limit)
+    if not pubs:
+        return None, None
+
+    latest = pubs[0]
+    user_data["waiting_for_linkedin_metrics"] = (int(latest["id"]), None)
+    buttons = [
+        [
+            InlineKeyboardButton(
+                f"📝 #{p['id']} — {(p.get('title') or p['job_id'][-8:])[:42]}",
+                callback_data=f"logstats-{p['id']}_0",
+            )
+        ]
+        for p in pubs
+    ]
+    msg = (
+        "📊 <b>Log LinkedIn Metrics</b>\n\n"
+        f"Reply with <code>impressions reactions comments</code> (e.g. <code>40000 320 28</code>) "
+        f"to update your latest post (<b>#{latest['id']}</b>), or pick a specific post below:"
+    )
+    return msg, InlineKeyboardMarkup(buttons)
+
+
+async def logstats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log manual LinkedIn impressions/reactions/comments for recent posts."""
+    user_id = update.effective_user.id
+    authorized_users: list[int] = context.bot_data.get("authorized_users", [])
+    if user_id not in authorized_users:
+        return
+
+    settings = context.bot_data.get("settings")
+    from src.analytics import AnalyticsCollector
+
+    collector = AnalyticsCollector(settings)
+    await collector.backfill_from_scheduled_posts()
+    pubs = await collector.get_recent_linkedin_publications(limit=5)
+    if not pubs:
+        await update.message.reply_text("📭 No published LinkedIn posts found yet.")
+        return
+
+    raw_args = " ".join(context.args or []).strip()
+    if raw_args:
+        latest = pubs[0]
+        try:
+            metrics = await collector.record_manual_linkedin_metrics(
+                publication_id=int(latest["id"]),
+                raw_reply=raw_args,
+            )
+            await update.message.reply_text(
+                _format_saved_linkedin_metrics_html(int(latest["id"]), metrics),
+                parse_mode="HTML",
+            )
+            return
+        except ValueError as err:
+            await update.message.reply_text(f"⚠️ {html.escape(str(err))}", parse_mode="HTML")
+            return
+
+    msg, keyboard = await build_logstats_prompt_payload(settings, context.user_data, limit=5)
+    await update.message.reply_text(msg, parse_mode="HTML", reply_markup=keyboard)
 
 
 async def restore_model_task(settings, original_model: str, delay_sec: float, bot, chat_id: int):
@@ -1357,6 +1510,20 @@ async def process_platform_schedule(
                 status="scheduled_native",
                 platform_url=url,
             )
+            try:
+                from src.analytics import AnalyticsCollector
+
+                await AnalyticsCollector(settings).record_publication(
+                    job_id=job_id,
+                    platform=platform,
+                    platform_url=url,
+                    caption=caption,
+                    published_at_utc=scheduled_utc,
+                    privacy_status="scheduled",
+                )
+            except Exception as analytics_exc:
+                logger.warning(f"Failed to schedule analytics checkpoints for YouTube native: {analytics_exc}")
+
             confirm_msg = (
                 f"📅 <b>YouTube Short Scheduled!</b> (Queue <code>#{sched_id}</code>)\n"
                 f"⏰ <b>Releases:</b> <code>{html.escape(local_display)}</code>\n"
@@ -1456,7 +1623,27 @@ async def process_platform_publish(chat_id: int, context: ContextTypes.DEFAULT_T
             fc_note = publisher.format_comment_status_html(caption)
             success_msg = f"✅ <b>Posted to LinkedIn!</b>{fc_note}\n🔗 {html.escape(url)}"
         else:
+            url = None
             success_msg = f"⚠️ Platform {html.escape(platform)} upload not implemented."
+
+        if platform in ("youtube", "tiktok", "linkedin"):
+            try:
+                from src.analytics import AnalyticsCollector
+
+                privacy = (
+                    settings.publishing.tiktok.mode
+                    if platform == "tiktok"
+                    else "public"
+                )
+                await AnalyticsCollector(settings).record_publication(
+                    job_id=job_id,
+                    platform=platform,
+                    platform_url=url,
+                    caption=caption,
+                    privacy_status=privacy,
+                )
+            except Exception as analytics_exc:
+                logger.warning(f"Failed to record analytics publication for {platform}: {analytics_exc}")
             
         await context.bot.edit_message_text(
             chat_id=chat_id, 
