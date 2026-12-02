@@ -186,6 +186,13 @@ class StorySpec(BaseModel):
     editorial_angle: str = Field(description="The unique perspective on this topic")
     audience: str = Field(description="Target audience for this video")
     hook: str = Field(description="Opening hook to grab attention in the first 3 seconds")
+    visual_hook_banner: Optional[str] = Field(
+        None,
+        description=(
+            "3-6 word high-contrast title-case banner overlaid on-screen during t=0..2.5s "
+            "to stop scrolling (no emojis or hashtags, e.g., 'Robotic Hand Ties Knots')."
+        ),
+    )
     ending_type: str = Field(
         description=(
             "The type of ending used: 'practical_takeaway', 'return_to_hook', "
@@ -219,10 +226,61 @@ class _LLMStorySpec(BaseModel):
     editorial_angle: str
     audience: str
     hook: str
+    visual_hook_banner: Optional[str] = None
     ending_type: str
     attribution: AttributionSpec
     script: list[ScriptSegment]
     visual_beats: list[VisualBeat]
+
+
+WEAK_HOOK_OPENERS = (
+    "in today's video",
+    "in this video",
+    "check this out",
+    "have you ever wondered",
+    "wait until you see",
+    "hey guys",
+    "welcome back",
+    "today we are",
+    "today we're",
+    "here is a cool",
+    "watch what happens",
+)
+
+
+def has_weak_hook_opener(text: str) -> bool:
+    """Return True when the narration opens with generic low-retention filler."""
+    cleaned = " ".join((text or "").lower().strip().split())
+    if not cleaned:
+        return True
+    return any(cleaned.startswith(opener) for opener in WEAK_HOOK_OPENERS)
+
+
+def normalize_visual_hook_banner(
+    banner: Optional[str],
+    topic: str = "",
+    hook: str = "",
+    max_words: int = 6,
+    max_chars: int = 48,
+) -> str:
+    """Return a clean 3-6 word visual hook banner suitable for top-of-frame rendering."""
+    raw = " ".join((banner or "").replace("#", "").strip().strip("\"'").split())
+    words = raw.split()
+    if 2 <= len(words) <= max_words and len(raw) <= max_chars:
+        return raw
+
+    if len(words) > max_words:
+        trimmed = " ".join(words[:max_words])
+        if len(trimmed) <= max_chars:
+            return trimmed
+
+    # Synthesize deterministically from topic or hook
+    fallback_src = " ".join((topic or hook or "How This Works").replace("#", "").split())
+    fallback_words = [w.strip(".,!?:;\"'") for w in fallback_src.split() if w.strip(".,!?:;\"'")]
+    candidate = " ".join(fallback_words[:max_words])
+    if len(candidate) > max_chars:
+        candidate = candidate[:max_chars].rsplit(" ", 1)[0].strip()
+    return candidate or "Engineering Breakdown"
 
 
 # =============================================================================
@@ -320,6 +378,9 @@ class EditorialAgent:
         # 6. Check ending quality (attempt one automatic fix if poor)
         spec = await self._validate_and_fix_ending(spec, target_duration, target_words, tolerance_words)
 
+        # 6b. Check first-3s hook opener & normalize visual_hook_banner
+        spec = await self._validate_and_fix_hook(spec, target_words, tolerance_words)
+
         # Attach research report if non-empty
         if research_report.verified_facts or research_report.summary or research_report.official_creator_or_org:
             spec.research_report = research_report
@@ -394,6 +455,7 @@ class EditorialAgent:
         )
 
         spec = await self._validate_and_fix_ending(spec, target_duration, target_words, tolerance_words)
+        spec = await self._validate_and_fix_hook(spec, target_words, tolerance_words)
         spec.research_report = latest_spec.research_report
 
         new_actual_words = count_script_words(spec.script)
@@ -634,6 +696,52 @@ class EditorialAgent:
             logger.warning(f"[Editorial V2] Ending fix failed, keeping original: {e}")
             return spec
 
+    async def _validate_and_fix_hook(
+        self,
+        spec: StorySpec,
+        target_words: int,
+        tolerance_words: int,
+    ) -> StorySpec:
+        """
+        Ensure the opening segment avoids weak generic filler and normalize the
+        3-6 word on-screen visual_hook_banner.
+        """
+        if spec.script and has_weak_hook_opener(spec.script[0].text):
+            logger.info("[Editorial V3] Weak hook opener detected, requesting punchy rewrite")
+            first_text = spec.script[0].text.strip()
+            current_words = count_script_words(spec.script)
+            full_script = "\n".join(f"- {s.speaker}: {s.text}" for s in spec.script)
+            system_prompt = (
+                "You are a short-form retention editor. "
+                "Rewrite ONLY the opening hook sentence so the first 3 seconds state a concrete "
+                "mechanism, visual surprise, contrast, or real number immediately. "
+                "NEVER start with 'In today's video', 'Check this out', 'Hey guys', or generic hype."
+            )
+            user_prompt = (
+                f"CURRENT SCRIPT:\n{full_script}\n\n"
+                f"WEAK OPENER: \"{first_text}\"\n\n"
+                f"TASK: Rewrite the full script replacing only the weak opener with a direct, "
+                f"high-curiosity engineering hook. Keep total words near {current_words} "
+                f"(acceptable range: {target_words - tolerance_words}–{target_words + tolerance_words})."
+            )
+            try:
+                raw = await self.llm.generate_structured(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    response_model=_LLMStorySpec,
+                )
+                spec = self._llm_to_storyspec(raw)
+                logger.info("[Editorial V3] Opening hook strengthened successfully")
+            except Exception as e:
+                logger.warning(f"[Editorial V3] Hook fix failed, keeping original: {e}")
+
+        spec.visual_hook_banner = normalize_visual_hook_banner(
+            spec.visual_hook_banner,
+            topic=spec.topic,
+            hook=spec.hook,
+        )
+        return spec
+
     # =========================================================================
     # Prompt Construction
     # =========================================================================
@@ -644,11 +752,21 @@ class EditorialAgent:
             "You are an expert technology storyteller and short-form video scriptwriter.\n\n"
             "OBJECTIVE\n"
             "Turn the supplied source material and the user's editorial perspective into a "
-            "natural spoken narration for a short-form video.\n\n"
+            "high-retention spoken narration for a short-form video.\n\n"
             "PRIMARY RULE\n"
             "Tell the truth about what is actually shown. Never invent facts.\n"
             "When VERIFIED WEB RESEARCH is provided, use those verified specs, product names, "
             "and practical applications to ground the narration accurately.\n\n"
+            "FIRST 3 SECONDS HOOK & VISUAL BANNER (RETENTION CRITICAL)\n"
+            "- Open immediately in sentence 1 with a surprising engineering fact, real constraint, "
+            "contrast, or physical mechanism visible on screen.\n"
+            "- NEVER open with filler like 'In today's video', 'Check this out', 'Have you ever wondered', "
+            "'Wait until you see', 'Hey guys', or 'Welcome back'.\n"
+            "- Fill visual_hook_banner with a crisp 3-6 word title-case hook headline shown at the top "
+            "for the first 2.5 seconds (no emojis, no hashtags, e.g., '3D Printed Pneumatic Gripper').\n\n"
+            "SPOKEN SEARCH SEO\n"
+            "- Naturally speak the exact product name, domain keyword, or mechanism early in the narration "
+            "because YouTube Shorts, LinkedIn, and TikTok index spoken transcripts for search.\n\n"
             "ATTRIBUTION RULES\n"
             "- Carefully distinguish the post uploader from the actual developer/researcher.\n"
             "- The post uploader may simply be a media curator sharing someone else's work.\n"
@@ -670,10 +788,11 @@ class EditorialAgent:
             "- Use a natural editorial structure; vary it per video.\n"
             "- Do NOT always open with the attribution.\n"
             "- Common patterns: Hook → What → Who → How → Why | Who → Observation → How → Takeaway.\n\n"
-            "ENDING\n"
+            "ENDING & LOOPABILITY\n"
             "- End with a complete, natural sentence.\n"
             "- No abrupt stops, no 'and that's it', no repeated idea from prior sentence.\n"
-            "- Good endings: practical takeaway, return to hook, consequence, simple conclusion.\n\n"
+            "- Prefer loop-ready or takeaway endings ('return_to_hook', 'practical_takeaway', 'consequence') "
+            "that connect smoothly back to why the opening demonstration matters.\n\n"
             "TIMING\n"
             "- The target word count is supplied in the user prompt. Write to fill it naturally.\n"
             "- Do NOT mention the word count or timing in the narration.\n\n"
@@ -845,10 +964,10 @@ class EditorialAgent:
                 """
                 INSERT OR REPLACE INTO story_specs (
                     job_id, version, topic, novelty, editorial_angle,
-                    audience, hook, script, visual_beats,
+                    audience, hook, visual_hook_banner, script, visual_beats,
                     attribution, narration_spec, source_facts,
                     source_duration, target_output_duration, loop_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -858,6 +977,7 @@ class EditorialAgent:
                     spec.editorial_angle,
                     spec.audience,
                     spec.hook,
+                    spec.visual_hook_banner,
                     json.dumps([s.model_dump() for s in spec.script]),
                     json.dumps([v.model_dump() for v in spec.visual_beats]),
                     attribution_json,
@@ -889,9 +1009,13 @@ class EditorialAgent:
         """Load latest StorySpec plus V2 duration/loop fields."""
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
+            # Ensure older SQLite tables also tolerate queries if migration wasn't run
+            cols_cur = await db.execute("PRAGMA table_info(story_specs)")
+            col_names = {c[1] for c in await cols_cur.fetchall()}
+            banner_select = ", visual_hook_banner" if "visual_hook_banner" in col_names else ""
             cursor = await db.execute(
-                """
-                SELECT version, topic, novelty, editorial_angle, audience, hook, script,
+                f"""
+                SELECT version, topic, novelty, editorial_angle, audience, hook{banner_select}, script,
                        visual_beats, attribution, narration_spec, source_facts,
                        source_duration, target_output_duration, loop_count
                 FROM story_specs
@@ -957,12 +1081,19 @@ class EditorialAgent:
             except Exception:
                 pass
 
+        visual_banner = (
+            row["visual_hook_banner"]
+            if "visual_hook_banner" in row.keys()
+            else None
+        )
+
         spec = StorySpec(
             topic=row["topic"],
             novelty=row["novelty"],
             editorial_angle=row["editorial_angle"],
             audience=row["audience"],
             hook=row["hook"],
+            visual_hook_banner=visual_banner,
             ending_type="simple_conclusion",
             attribution=attribution,
             script=script,
@@ -1000,6 +1131,7 @@ class EditorialAgent:
             editorial_angle=raw.editorial_angle,
             audience=raw.audience,
             hook=raw.hook,
+            visual_hook_banner=raw.visual_hook_banner,
             ending_type=raw.ending_type,
             attribution=raw.attribution,
             script=raw.script,

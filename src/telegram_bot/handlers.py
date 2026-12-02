@@ -483,7 +483,10 @@ async def process_editorial_draft(
         draft_text = f"📝 <b>DRAFT READY (Job: <code>{job_id[-8:]}</code>)</b>{timing_line}{credit_line}{research_line}\n\n"
         draft_text += f"<b>Topic:</b> {html.escape(spec.topic)}\n"
         draft_text += f"<b>Angle:</b> {html.escape(spec.editorial_angle)}\n"
-        draft_text += f"<b>Hook:</b> {html.escape(spec.hook)}\n\n"
+        draft_text += f"<b>Hook:</b> {html.escape(spec.hook)}\n"
+        if getattr(spec, "visual_hook_banner", None):
+            draft_text += f"<b>Banner (0-2.5s):</b> <code>{html.escape(spec.visual_hook_banner)}</code>\n"
+        draft_text += "\n"
         draft_text += "<b>🎬 Script:</b>\n"
         for seg in spec.script:
             draft_text += f"<i>{html.escape(seg.speaker)}:</i> {html.escape(seg.text)}\n"
@@ -568,7 +571,10 @@ async def process_editorial_revision(
         draft_text = f"📝 <b>REVISED DRAFT (Job: <code>{job_id[-8:]}</code>)</b>{timing_line}\n\n"
         draft_text += f"<b>Topic:</b> {html.escape(spec.topic)}\n"
         draft_text += f"<b>Angle:</b> {html.escape(spec.editorial_angle)}\n"
-        draft_text += f"<b>Hook:</b> {html.escape(spec.hook)}\n\n"
+        draft_text += f"<b>Hook:</b> {html.escape(spec.hook)}\n"
+        if getattr(spec, "visual_hook_banner", None):
+            draft_text += f"<b>Banner (0-2.5s):</b> <code>{html.escape(spec.visual_hook_banner)}</code>\n"
+        draft_text += "\n"
         draft_text += "<b>🎬 Script:</b>\n"
         for seg in spec.script:
             draft_text += f"<i>{html.escape(seg.speaker)}:</i> {html.escape(seg.text)}\n"
@@ -742,6 +748,42 @@ async def process_video_pipeline(
         
         renderer = VideoRenderer(settings)
         final_video_path = await renderer.render(plan)
+
+        # Run Automated QA Review Engine (Gates A-D)
+        await job_manager.update_job_state(job_id, JobState.AUTOMATED_REVIEW)
+        qa_summary = ""
+        try:
+            import aiosqlite
+            from src.agents.editorial import EditorialAgent
+            from src.review import ReviewEngine
+
+            editorial = EditorialAgent(settings)
+            spec, *_ = await editorial._get_story_spec_full(job_id)
+
+            src_url = src_caption = None
+            async with aiosqlite.connect(settings.paths.db_file) as db:
+                db.row_factory = aiosqlite.Row
+                cur = await db.execute(
+                    "SELECT source_url, source_caption FROM content_jobs WHERE id = ?",
+                    (job_id,),
+                )
+                row = await cur.fetchone()
+                if row:
+                    src_url = row["source_url"]
+                    src_caption = row["source_caption"]
+
+            review_report = await ReviewEngine(settings).review_job(
+                job_id=job_id,
+                spec=spec,
+                video_path=final_video_path,
+                source_url=src_url,
+                source_caption=src_caption,
+                plan=plan,
+            )
+            context.user_data[f"review_report_{job_id}"] = review_report
+            qa_summary = "\n\n" + review_report.format_telegram_summary()
+        except Exception as qa_exc:
+            logger.warning(f"Automated QA review non-fatal error for Job {job_id}: {qa_exc}")
         
         await job_manager.update_job_state(job_id, JobState.VIDEO_READY_FOR_USER)
         await status_msg.edit_text(
@@ -767,6 +809,12 @@ async def process_video_pipeline(
         thumb_candidate = str(Path(settings.paths.renders_dir) / f"{job_id}_thumb.jpg")
         thumb_path = await renderer.extract_thumbnail(final_video_path, thumb_candidate)
 
+        video_caption = (
+            f"Here is your final video for <code>{html.escape(plan.job_id[-8:])}</code>!"
+            f"{qa_summary}\n\n"
+            f"Click Approve below to move to Publishing."
+        )[:1020]
+
         try:
             with open(final_video_path, 'rb') as video_file:
                 thumb_file = open(thumb_path, 'rb') if thumb_path else None
@@ -778,7 +826,7 @@ async def process_video_pipeline(
                         width=out_width or None,
                         height=out_height or None,
                         thumbnail=thumb_file,
-                        caption=f"Here is your final video for <code>{html.escape(plan.job_id[-8:])}</code>!\n\nClick Approve below to move to Publishing.",
+                        caption=video_caption,
                         parse_mode="HTML",
                         reply_markup=InlineKeyboardMarkup(keyboard),
                         supports_streaming=True,
@@ -831,6 +879,44 @@ async def process_publishing_pipeline(chat_id: int, context: ContextTypes.DEFAUL
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
 
+def _format_platform_caption_preview(platform: str, caption, revised: bool = False) -> str:
+    """Format a safe HTML Telegram preview for YouTube, LinkedIn, or TikTok captions."""
+    suffix = " (Revised)" if revised else ""
+    if platform == "youtube":
+        tags = getattr(caption, "tags", None) or []
+        tags_line = (
+            f"\n\n<b>Tags:</b> <code>{html.escape(', '.join(tags))}</code>"
+            if tags
+            else ""
+        )
+        return (
+            f"🩳 <b>YouTube Shorts Caption{suffix}</b>\n"
+            f"─────────────────────────────\n"
+            f"<b>Title:</b> {html.escape(caption.title)}\n\n"
+            f"<b>Description:</b>\n{html.escape(caption.description)}"
+            f"{tags_line}"
+        )
+    if platform == "linkedin":
+        first_comment = getattr(caption, "first_comment", None)
+        fc_line = (
+            f"\n\n💬 <b>Auto First Comment:</b>\n<i>{html.escape(first_comment)}</i>"
+            if first_comment
+            else ""
+        )
+        return (
+            f"📎 <b>LinkedIn Post{suffix}</b>\n"
+            f"─────────────────────────────\n"
+            f"<b>Video Title:</b> {html.escape(caption.title)}\n\n"
+            f"{html.escape(caption.commentary)}"
+            f"{fc_line}"
+        )
+    return (
+        f"🎵 <b>TikTok Caption{suffix}</b>\n"
+        f"─────────────────────────────\n"
+        f"{html.escape(str(caption))}"
+    )
+
+
 async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFAULT_TYPE, job_id: str, platform: str, message_id_to_edit: int):
     """Generates a caption for a specific platform and asks for approval."""
     from src.telegram_bot.job_manager import JobManager
@@ -867,16 +953,14 @@ async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFA
             agent = YoutubeCaptionAgent(settings)
             caption = await agent.generate_caption(spec)
             context.user_data[f"caption_{platform}_{job_id}"] = caption
-            
-            caption_text = f"🩳 **YouTube Shorts Caption**\n─────────────────────────────\n**Title:** {caption.title}\n\n**Description:**\n{caption.description}"
+            caption_text = _format_platform_caption_preview(platform, caption)
         elif platform == "tiktok":
             from src.agents.publishers.tiktok import TiktokCaptionAgent
             from src.agents.llm_client import LLMClient
             agent = TiktokCaptionAgent(LLMClient(settings))
             caption = await agent.generate_caption(spec)
             context.user_data[f"caption_{platform}_{job_id}"] = caption
-            
-            caption_text = f"🎵 **TikTok Caption**\n─────────────────────────────\n{caption}"
+            caption_text = _format_platform_caption_preview(platform, caption)
         elif platform == "linkedin":
             from src.agents.publishers.linkedin import LinkedinCaptionAgent
             import aiosqlite
@@ -915,12 +999,7 @@ async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFA
                 ),
             )
             context.user_data[f"caption_{platform}_{job_id}"] = caption
-
-            caption_text = (
-                f"📎 <b>LinkedIn Post</b>\n─────────────────────────────\n"
-                f"<b>Video Title:</b> {html.escape(caption.title)}\n\n"
-                f"{html.escape(caption.commentary)}"
-            )
+            caption_text = _format_platform_caption_preview(platform, caption)
         else:
             await context.bot.edit_message_text(
                 chat_id=chat_id, message_id=message_id_to_edit, text=f"⚠️ Platform {platform} not fully implemented yet."
@@ -928,16 +1007,13 @@ async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFA
             # Revert state
             await job_manager.update_job_state(job_id, JobState.WAITING_PLATFORM_SELECTION)
             return
-            
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
         slot_footer, reply_markup = await _build_caption_review_controls(platform, job_id, settings)
-        parse_mode = "HTML" if platform == "linkedin" else "Markdown"
         await context.bot.edit_message_text(
             chat_id=chat_id,
             message_id=message_id_to_edit,
             text=caption_text + slot_footer,
-            parse_mode=parse_mode,
+            parse_mode="HTML",
             reply_markup=reply_markup,
         )
         
@@ -961,10 +1037,7 @@ async def _build_caption_review_controls(platform: str, job_id: str, settings):
         try:
             scheduler = PublishScheduler(settings)
             _, local_label = await scheduler.get_next_best_slot(platform)
-            if platform == "linkedin":
-                slot_footer = f"\n\n⏰ <b>Next Optimal Slot:</b> <code>{html.escape(local_label)}</code>"
-            else:
-                slot_footer = f"\n\n⏰ **Next Optimal Slot:** `{local_label}`"
+            slot_footer = f"\n\n⏰ <b>Next Optimal Slot:</b> <code>{html.escape(local_label)}</code>"
         except Exception as exc:
             logger.warning(f"Could not compute next optimal slot for {platform}: {exc}")
 
@@ -1121,31 +1194,43 @@ async def process_platform_publish(chat_id: int, context: ContextTypes.DEFAULT_T
             from src.publishers.youtube_publisher import YoutubePublisher
             publisher = YoutubePublisher(settings)
             url = await publisher.upload_video(video_path, caption)
-            success_msg = f"✅ **Posted to YouTube Shorts!**\n🔗 [View Video]({url})"
+            success_msg = f"✅ <b>Posted to YouTube Shorts!</b>\n🔗 {html.escape(url)}"
         elif platform == "tiktok":
             from src.publishers.tiktok_publisher import TiktokPublisher
             publisher = TiktokPublisher(settings)
             url = await publisher.publish(video_path, caption)
             safe_caption = html.escape(str(caption or ""))
-            success_msg = (
-                f"✅ <b>Sent to TikTok Inbox!</b>\n"
-                f"Open the <b>TikTok mobile app → Inbox → System notifications</b> to finish posting.\n\n"
-                f"<b>Tap to copy caption</b> <i>(TikTok Inbox API does not attach captions automatically)</i>:\n"
-                f"<pre>{safe_caption}</pre>"
-            )
+            if settings.publishing.tiktok.mode == "direct":
+                success_msg = (
+                    f"✅ <b>Published to TikTok Direct Post!</b>\n"
+                    f"Privacy: <code>{html.escape(settings.publishing.tiktok.privacy_level)}</code>\n"
+                    f"🔗 {html.escape(url)}"
+                )
+            else:
+                success_msg = (
+                    f"✅ <b>Sent to TikTok Inbox!</b>\n"
+                    f"Open the <b>TikTok mobile app → Inbox → System notifications</b> to finish posting.\n\n"
+                    f"<b>Tap to copy caption</b> <i>(TikTok Inbox API does not attach captions automatically)</i>:\n"
+                    f"<pre>{safe_caption}</pre>"
+                )
         elif platform == "linkedin":
             from src.publishers.linkedin_publisher import LinkedinPublisher
             publisher = LinkedinPublisher(settings)
             url = await publisher.publish(video_path, caption)
-            success_msg = f"✅ **Posted to LinkedIn!**\n🔗 [View Post]({url})"
+            has_fc = bool(
+                settings.publishing.linkedin.auto_first_comment
+                and (getattr(caption, "first_comment", None) or "").strip()
+            )
+            fc_note = "\n💬 First comment posted automatically (if comment permission granted)." if has_fc else ""
+            success_msg = f"✅ <b>Posted to LinkedIn!</b>{fc_note}\n🔗 {html.escape(url)}"
         else:
-            success_msg = f"⚠️ Platform {platform} upload not implemented."
+            success_msg = f"⚠️ Platform {html.escape(platform)} upload not implemented."
             
         await context.bot.edit_message_text(
             chat_id=chat_id, 
             message_id=message_id_to_edit, 
             text=success_msg,
-            parse_mode="HTML" if platform == "tiktok" else "Markdown"
+            parse_mode="HTML",
         )
         
         # Loop back to platform selection
@@ -1187,7 +1272,7 @@ async def process_caption_revision(
             agent = YoutubeCaptionAgent(settings)
             revised_caption = await agent.revise_caption(current_caption, instructions)
             context.user_data[f"caption_{platform}_{job_id}"] = revised_caption
-            caption_text = f"🩳 **YouTube Shorts Caption (Revised)**\n─────────────────────────────\n**Title:** {revised_caption.title}\n\n**Description:**\n{revised_caption.description}"
+            caption_text = _format_platform_caption_preview(platform, revised_caption, revised=True)
         elif platform == "tiktok":
             from src.agents.editorial import EditorialAgent
             from src.agents.llm_client import LLMClient
@@ -1198,25 +1283,20 @@ async def process_caption_revision(
             agent = TiktokCaptionAgent(LLMClient(settings))
             revised_caption = await agent.revise_caption(spec, current_caption, instructions)
             context.user_data[f"caption_{platform}_{job_id}"] = revised_caption
-            caption_text = f"🎵 **TikTok Caption (Revised)**\n─────────────────────────────\n{revised_caption}"
+            caption_text = _format_platform_caption_preview(platform, revised_caption, revised=True)
         elif platform == "linkedin":
             from src.agents.publishers.linkedin import LinkedinCaptionAgent
             agent = LinkedinCaptionAgent(settings)
             revised_caption = await agent.revise_caption(current_caption, instructions)
             context.user_data[f"caption_{platform}_{job_id}"] = revised_caption
-            caption_text = (
-                f"📎 <b>LinkedIn Post (Revised)</b>\n─────────────────────────────\n"
-                f"<b>Video Title:</b> {html.escape(revised_caption.title)}\n\n"
-                f"{html.escape(revised_caption.commentary)}"
-            )
+            caption_text = _format_platform_caption_preview(platform, revised_caption, revised=True)
         else:
             raise NotImplementedError(f"Caption revision for {platform} not implemented.")
             
         slot_footer, reply_markup = await _build_caption_review_controls(platform, job_id, settings)
-        parse_mode = "HTML" if platform == "linkedin" else "Markdown"
         await status_msg.edit_text(
             caption_text + slot_footer,
-            parse_mode=parse_mode,
+            parse_mode="HTML",
             reply_markup=reply_markup,
         )
         

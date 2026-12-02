@@ -73,12 +73,21 @@ class YoutubePublisher:
             status_body["publishAt"] = publish_at_iso
             logger.info(f"Scheduling YouTube Short natively via publishAt={publish_at_iso}")
 
+        snippet = {
+            "title": caption.title[: self.settings.publishing.youtube.max_title_length],
+            "description": caption.description[: self.settings.publishing.youtube.max_description_length],
+            "categoryId": self.settings.publishing.youtube.default_category or "28",
+        }
+        tags = [
+            str(t).lstrip("#").strip()
+            for t in (getattr(caption, "tags", None) or [])
+            if str(t).strip()
+        ]
+        if tags:
+            snippet["tags"] = tags[:15]
+
         body = {
-            "snippet": {
-                "title": caption.title,
-                "description": caption.description,
-                "categoryId": "28",  # 28 = Science & Technology
-            },
+            "snippet": snippet,
             "status": status_body,
         }
         

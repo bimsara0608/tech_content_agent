@@ -217,14 +217,20 @@ class LinkedinPublisher:
             else:
                 raise RuntimeError("Timed out waiting for LinkedIn video to finish processing.")
 
-            # 5. Publish post to personal profile feed
+            # 5. Publish post to personal profile feed (strip external URLs if configured)
+            commentary = caption.commentary
+            if self.settings.publishing.linkedin.strip_urls_from_body:
+                from src.agents.publishers.linkedin import extract_and_strip_urls
+
+                commentary, _ = extract_and_strip_urls(commentary)
+
             logger.info("Creating LinkedIn post on personal profile...")
             post_resp = await client.post(
                 "https://api.linkedin.com/rest/posts",
                 headers=rest_headers,
                 json={
                     "author": person_urn,
-                    "commentary": caption.commentary[:3000],
+                    "commentary": commentary[: self.settings.publishing.linkedin.max_caption_length],
                     "visibility": "PUBLIC",
                     "distribution": {
                         "feedDistribution": "MAIN_FEED",
@@ -246,6 +252,54 @@ class LinkedinPublisher:
 
             post_id = post_resp.headers.get("x-restli-id") or post_resp.headers.get("X-RestLi-Id")
             logger.info(f"Published to LinkedIn successfully! Post ID: {post_id}")
+
+            # 6. Post optional first comment (non-fatal if comment scope isn't enabled)
+            first_comment = (getattr(caption, "first_comment", None) or "").strip()
+            if (
+                post_id
+                and first_comment
+                and self.settings.publishing.linkedin.auto_first_comment
+            ):
+                await self._post_first_comment(
+                    client=client,
+                    rest_headers=rest_headers,
+                    person_urn=person_urn,
+                    post_id=post_id,
+                    comment_text=first_comment,
+                )
+
             if post_id:
                 return f"https://www.linkedin.com/feed/update/{post_id}/"
             return "https://www.linkedin.com/feed/"
+
+    async def _post_first_comment(
+        self,
+        client,
+        rest_headers: dict[str, str],
+        person_urn: str,
+        post_id: str,
+        comment_text: str,
+    ) -> bool:
+        """Post an optional first comment on the newly published post without failing publication."""
+        encoded_post = urllib.parse.quote(post_id, safe="")
+        comment_url = f"https://api.linkedin.com/rest/socialActions/{encoded_post}/comments"
+        try:
+            resp = await client.post(
+                comment_url,
+                headers=rest_headers,
+                json={
+                    "actor": person_urn,
+                    "object": post_id,
+                    "message": {"text": comment_text[:1250]},
+                },
+            )
+            if not resp.is_success:
+                logger.warning(
+                    f"LinkedIn auto first-comment skipped ({resp.status_code}): {resp.text}"
+                )
+                return False
+            logger.info(f"Posted LinkedIn first comment on {post_id}")
+            return True
+        except Exception as exc:
+            logger.warning(f"LinkedIn auto first-comment error (non-fatal): {exc}")
+            return False

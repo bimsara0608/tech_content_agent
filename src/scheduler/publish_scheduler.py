@@ -562,12 +562,19 @@ class PublishScheduler:
         try:
             if platform == "tiktok":
                 safe_cap = html.escape(str(caption or ""))
-                msg = (
-                    f"⏰✅ <b>Scheduled TikTok Video Sent to Inbox!</b>\n"
-                    f"Job: <code>{html.escape(job_id[-8:])}</code> ({html.escape(local_display or '')})\n"
-                    f"Open <b>TikTok mobile app → Inbox → System notifications</b> to post.\n\n"
-                    f"<b>Tap to copy caption:</b>\n<pre>{safe_cap}</pre>"
-                )
+                if self.settings.publishing.tiktok.mode == "direct":
+                    msg = (
+                        f"⏰✅ <b>Scheduled TikTok Video Published!</b>\n"
+                        f"Job: <code>{html.escape(job_id[-8:])}</code> ({html.escape(local_display or '')})\n"
+                        f"Posted via TikTok Direct Post (<code>{html.escape(self.settings.publishing.tiktok.privacy_level)}</code>)."
+                    )
+                else:
+                    msg = (
+                        f"⏰✅ <b>Scheduled TikTok Video Sent to Inbox!</b>\n"
+                        f"Job: <code>{html.escape(job_id[-8:])}</code> ({html.escape(local_display or '')})\n"
+                        f"Open <b>TikTok mobile app → Inbox → System notifications</b> to post.\n\n"
+                        f"<b>Tap to copy caption:</b>\n<pre>{safe_cap}</pre>"
+                    )
             else:
                 msg = (
                     f"⏰✅ <b>Scheduled {html.escape(platform.capitalize())} Post Published!</b>\n"

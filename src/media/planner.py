@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+from typing import Optional
 from pydantic import BaseModel
 
 from src.logger import get_logger
@@ -37,6 +38,7 @@ class RenderPlan(BaseModel):
     loop_count: int = 1                   # How many times the clip must loop
     source_width: int = 0                 # Pixel width of source video (0 = unknown)
     source_height: int = 0                # Pixel height of source video (0 = unknown)
+    visual_hook_banner: Optional[str] = None  # 3-6 word hook banner shown at t=0..2.5s
 
 
 class ShotPlanner:
@@ -211,6 +213,7 @@ class ShotPlanner:
             loop_count=loop_count,
             source_width=source_width,
             source_height=source_height,
+            visual_hook_banner=getattr(spec, "visual_hook_banner", None),
         )
         
         logger.info(

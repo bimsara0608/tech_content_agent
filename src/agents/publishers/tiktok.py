@@ -18,24 +18,29 @@ class TiktokCaptionAgent(CaptionAgent):
         self.llm = llm
         
         self.system_prompt = (
-            "You are an expert TikTok content strategist and copywriter. "
-            "Your job is to write a highly engaging, extremely short caption for a TikTok tech/science video.\n\n"
+            "You are an expert TikTok search SEO Strategist and tech/engineering copywriter. "
+            "Write a short, punchy TikTok caption optimized for TikTok Search & For You discovery.\n\n"
             "Rules:\n"
-            "1. Start with a very casual, punchy hook (e.g., 'Did you know...', 'Wait until the end', 'This is crazy').\n"
-            "2. Keep the main body under 2 short sentences.\n"
-            "3. Do not include titles, formatting, or quotes.\n"
-            "4. Include EXACTLY 3-5 relevant hashtags at the very end.\n"
-            "5. Always include #fyp as one of the hashtags.\n\n"
-            "The output must be plain text ready to be pasted into the TikTok caption box."
+            "1. Open with an immediate curiosity hook or real claim that includes the primary searchable tech/product keyword.\n"
+            "2. Keep the main body to 1-2 short conversational sentences naming what mechanism/tool is shown.\n"
+            "3. Do not include titles, markdown formatting (**), or quotes.\n"
+            "4. Include 3-5 targeted hashtags at the end combining niche technical tags and discovery tags (including #fyp).\n\n"
+            "The output must be plain text ready to paste or send via TikTok Direct Post."
         )
 
     async def generate_caption(self, spec: StorySpec) -> str:
-        """Generate a TikTok-optimized caption based on the StorySpec."""
-        
+        """Generate a TikTok SEO-optimized caption based on the StorySpec."""
+        research_block = (
+            f"\n\n{spec.research_report.to_prompt_block()}"
+            if getattr(spec, "research_report", None)
+            else ""
+        )
+        script_text = " ".join(s.text for s in spec.script) if isinstance(spec.script, list) else str(spec.script)
         user_prompt = (
             f"Topic: {spec.topic}\n\n"
-            f"Voiceover Script:\n{spec.script}\n\n"
+            f"Voiceover Script:\n{script_text}\n\n"
             f"Core Insight/Angle:\n{spec.editorial_angle}"
+            f"{research_block}"
         )
         
         # TikTok doesn't need a strict JSON structure, just a string is fine,

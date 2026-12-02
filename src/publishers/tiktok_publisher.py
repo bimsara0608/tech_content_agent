@@ -7,6 +7,7 @@ import json
 import time
 import requests
 from pathlib import Path
+from typing import Optional
 
 from src.logger import get_logger
 from src.config import Settings
@@ -93,9 +94,67 @@ class TiktokPublisher:
 
         return access_token
 
-    async def publish(self, video_path: str, caption: str) -> str:
+    def _query_creator_info(self, access_token: str) -> dict:
+        """Query creator privacy options required by TikTok Direct Post API."""
+        try:
+            resp = requests.post(
+                "https://open.tiktokapis.com/v2/post/publish/creator_info/query/",
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json; charset=UTF-8",
+                },
+                timeout=15,
+            )
+            if resp.ok:
+                return (resp.json() or {}).get("data") or {}
+            logger.warning(f"TikTok creator_info query returned {resp.status_code}: {resp.text}")
+        except Exception as exc:
+            logger.warning(f"TikTok creator_info query failed (using config fallback): {exc}")
+        return {}
+
+    def _build_init_request(
+        self,
+        access_token: str,
+        file_size: int,
+        caption: Optional[str] = None,
+    ) -> tuple[str, dict]:
+        """Build TikTok Content Posting API endpoint and JSON payload for inbox or direct mode."""
+        source_info = {
+            "source": "FILE_UPLOAD",
+            "video_size": file_size,
+            "chunk_size": file_size,
+            "total_chunk_count": 1,
+        }
+        tt_cfg = self.settings.publishing.tiktok
+        if tt_cfg.mode == "direct":
+            creator_data = self._query_creator_info(access_token)
+            allowed_privacy = creator_data.get("privacy_level_options") or []
+            privacy = tt_cfg.privacy_level
+            if allowed_privacy and privacy not in allowed_privacy:
+                privacy = "SELF_ONLY" if "SELF_ONLY" in allowed_privacy else allowed_privacy[0]
+
+            init_url = "https://open.tiktokapis.com/v2/post/publish/video/init/"
+            payload = {
+                "post_info": {
+                    "title": str(caption or "").strip()[: tt_cfg.max_caption_length],
+                    "privacy_level": privacy,
+                    "disable_duet": tt_cfg.disable_duet,
+                    "disable_comment": tt_cfg.disable_comment,
+                    "disable_stitch": tt_cfg.disable_stitch,
+                },
+                "source_info": source_info,
+            }
+            return init_url, payload
+
+        # Default inbox/draft mode (works without Direct Post app audit)
+        return (
+            "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/",
+            {"source_info": source_info},
+        )
+
+    async def publish(self, video_path: str, caption: Optional[str] = None) -> str:
         """
-        Uploads a video to TikTok using the direct post API.
+        Uploads a video to TikTok using the Content Posting API (inbox or direct mode).
         
         Args:
             video_path: Absolute path to the finalized video file.
@@ -109,16 +168,8 @@ class TiktokPublisher:
         
         logger.info(f"Initializing TikTok upload for {video_path} ({file_size} bytes)...")
         
-        # 1. Initialize the upload (using inbox/draft mode - works without app audit)
-        init_url = "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/"
-        payload = {
-            "source_info": {
-                "source": "FILE_UPLOAD",
-                "video_size": file_size,
-                "chunk_size": file_size,
-                "total_chunk_count": 1
-            }
-        }
+        # 1. Initialize the upload (inbox draft mode by default, or direct post when configured)
+        init_url, payload = self._build_init_request(access_token, file_size, caption=caption)
 
         def _init_upload(token: str):
             return requests.post(

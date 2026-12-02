@@ -1,10 +1,17 @@
 """
-Review engine package.
-
-Implements the automated quality gates (Section 7):
-- Gate A: Source Integrity
-- Gate B: Editorial Integrity
-- Gate C: Media Integrity
-- Gate D: Platform Risk
-- Gate E: User Approval
+Automated Quality Assurance & Risk Gate Engine (Gates A-E).
 """
+
+from src.review.engine import (
+    GateResult,
+    ReviewEngine,
+    ReviewReport,
+    compute_trigram_overlap_percent,
+)
+
+__all__ = [
+    "GateResult",
+    "ReviewEngine",
+    "ReviewReport",
+    "compute_trigram_overlap_percent",
+]

@@ -109,6 +109,11 @@ video:
   attribution_font_size: 28
   attribution_opacity: 0.8
 
+  # Milestone 3: Retention & Broadcast Loudness
+  enable_visual_hook: true
+  visual_hook_duration_sec: 2.5
+  enable_loudnorm: true
+
 # --- Brand Identity ---
 brand:
   channel_name: ""  # Set your channel name
@@ -182,6 +187,14 @@ publishing:
     max_caption_length: 3000
     include_hashtags: true
     max_hashtags: 5
+    auto_first_comment: true
+    strip_urls_from_body: true
+
+  tiktok:
+    enabled: true
+    mode: "inbox"  # "inbox" (draft notification, safe without TikTok app audit) or "direct" (requires video.publish)
+    privacy_level: "SELF_ONLY"  # PUBLIC_TO_EVERYONE, MUTUAL_FOLLOW_FRIENDS, FOLLOWER_OF_CREATOR, SELF_ONLY
+    max_caption_length: 2200
 
 # --- Review Gates ---
 review:

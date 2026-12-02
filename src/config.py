@@ -16,7 +16,7 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from dotenv import load_dotenv
@@ -156,6 +156,10 @@ class VideoConfig(BaseModel):
     # Background audio ducking (original video audio mixed under narration)
     enable_background_audio: bool = True
     background_audio_volume: float = 0.35  # 35% of original video volume
+    # Hook banner & audio loudness normalization (Milestone 3)
+    enable_visual_hook: bool = True
+    visual_hook_duration_sec: float = 2.5
+    enable_loudnorm: bool = True
 
 
 class BrandConfig(BaseModel):
@@ -237,12 +241,26 @@ class LinkedInPublishConfig(BaseModel):
     max_caption_length: int = 3000
     include_hashtags: bool = True
     max_hashtags: int = 5
+    auto_first_comment: bool = True
+    strip_urls_from_body: bool = True
+
+
+class TikTokPublishConfig(BaseModel):
+    """TikTok publishing configuration."""
+    enabled: bool = True
+    mode: Literal["inbox", "direct"] = "inbox"
+    privacy_level: str = "SELF_ONLY"
+    max_caption_length: int = 2200
+    disable_duet: bool = False
+    disable_comment: bool = False
+    disable_stitch: bool = False
 
 
 class PublishingConfig(BaseModel):
     """Publishing configuration."""
     youtube: YouTubePublishConfig = Field(default_factory=YouTubePublishConfig)
     linkedin: LinkedInPublishConfig = Field(default_factory=LinkedInPublishConfig)
+    tiktok: TikTokPublishConfig = Field(default_factory=TikTokPublishConfig)
 
 
 class ReviewConfig(BaseModel):
@@ -255,6 +273,8 @@ class ReviewConfig(BaseModel):
     max_source_overlap_percent: int = 30
     min_audio_level_db: int = -30
     max_audio_level_db: int = -3
+    max_shorts_duration_sec: float = 180.0
+    enable_volumedetect: bool = True
 
 
 class JobsConfig(BaseModel):

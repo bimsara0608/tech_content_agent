@@ -66,6 +66,7 @@ ALTER TABLE story_specs ADD COLUMN narration_spec TEXT;  -- JSON: NarrationSpec
 ALTER TABLE story_specs ADD COLUMN source_duration REAL;
 ALTER TABLE story_specs ADD COLUMN target_output_duration REAL;
 ALTER TABLE story_specs ADD COLUMN loop_count INTEGER DEFAULT 1;
+ALTER TABLE story_specs ADD COLUMN visual_hook_banner TEXT;
 """
 
 SCHEMA_SQL = """
@@ -403,6 +404,19 @@ def init_database(db_path: str | Path) -> None:
         conn.close()
 
 
+def _apply_alter_statements(conn: sqlite3.Connection, statements: list[str]) -> None:
+    """Run ALTER TABLE statements individually, ignoring already-existing columns."""
+    for stmt in statements:
+        try:
+            conn.execute(stmt)
+            logger.info(f"Migration applied: {stmt[:60]}...")
+        except sqlite3.OperationalError as e:
+            if "duplicate column name" in str(e).lower():
+                pass  # Column already exists — idempotent skip
+            else:
+                raise
+
+
 def run_v2_migration(db_path: str | Path) -> None:
     """
     Apply the V2 schema migration to an existing database.
@@ -419,24 +433,18 @@ def run_v2_migration(db_path: str | Path) -> None:
     conn = sqlite3.connect(str(db_path))
     try:
         conn.execute("PRAGMA foreign_keys=ON")
-        # Each ALTER TABLE is run individually so one failure doesn't abort the rest
-        statements = [
-            "ALTER TABLE content_jobs ADD COLUMN video_duration_seconds REAL",
-            "ALTER TABLE story_specs ADD COLUMN attribution TEXT",
-            "ALTER TABLE story_specs ADD COLUMN narration_spec TEXT",
-            "ALTER TABLE story_specs ADD COLUMN source_duration REAL",
-            "ALTER TABLE story_specs ADD COLUMN target_output_duration REAL",
-            "ALTER TABLE story_specs ADD COLUMN loop_count INTEGER DEFAULT 1",
-        ]
-        for stmt in statements:
-            try:
-                conn.execute(stmt)
-                logger.info(f"Migration applied: {stmt[:60]}...")
-            except sqlite3.OperationalError as e:
-                if "duplicate column name" in str(e).lower():
-                    pass  # Column already exists — idempotent skip
-                else:
-                    raise
+        _apply_alter_statements(
+            conn,
+            [
+                "ALTER TABLE content_jobs ADD COLUMN video_duration_seconds REAL",
+                "ALTER TABLE story_specs ADD COLUMN attribution TEXT",
+                "ALTER TABLE story_specs ADD COLUMN narration_spec TEXT",
+                "ALTER TABLE story_specs ADD COLUMN source_duration REAL",
+                "ALTER TABLE story_specs ADD COLUMN target_output_duration REAL",
+                "ALTER TABLE story_specs ADD COLUMN loop_count INTEGER DEFAULT 1",
+                "ALTER TABLE story_specs ADD COLUMN visual_hook_banner TEXT",
+            ],
+        )
         conn.commit()
         logger.info("V2 migration complete")
     finally:
@@ -445,8 +453,8 @@ def run_v2_migration(db_path: str | Path) -> None:
 
 def run_phase2_migration(db_path: str | Path) -> None:
     """
-    Apply Phase 2 scheduler tables to an existing or newly initialized database.
-    Fully idempotent (CREATE TABLE IF NOT EXISTS).
+    Apply Phase 2 scheduler tables and Milestone 3 editorial columns
+    to an existing or newly initialized database. Fully idempotent.
     """
     db_path = Path(db_path)
     if not db_path.exists():
@@ -457,8 +465,14 @@ def run_phase2_migration(db_path: str | Path) -> None:
     try:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(MIGRATION_PHASE2_SCHEDULER_SQL)
+        _apply_alter_statements(
+            conn,
+            [
+                "ALTER TABLE story_specs ADD COLUMN visual_hook_banner TEXT",
+            ],
+        )
         conn.commit()
-        logger.info("Phase 2 scheduler migration complete")
+        logger.info("Phase 2 migration complete")
     finally:
         conn.close()
 

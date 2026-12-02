@@ -16,6 +16,8 @@ Audio strategy:
 from __future__ import annotations
 
 import asyncio
+import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -24,6 +26,22 @@ from src.config import Settings
 from src.media.planner import RenderPlan
 
 logger = get_logger(__name__)
+
+# Single-pass EBU R128 broadcast loudness normalization + 48 kHz resample (loudnorm
+# internally upsamples to 192 kHz, so resampling avoids AAC encoder NaN/rate quirks).
+_LOUDNORM_FILTER = "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000"
+_MAX_VOL_RE = re.compile(r"max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", re.IGNORECASE)
+
+
+def _escape_drawtext(text: str) -> str:
+    """Escape characters that have special meaning inside FFmpeg drawtext values."""
+    return (
+        text.replace("\\", "\\\\")
+        .replace("'", "\u2019")
+        .replace(":", "\\:")
+        .replace("%", "\\%")
+        .replace(",", "\\,")
+    )
 
 
 class VideoRenderer:
@@ -94,8 +112,33 @@ class VideoRenderer:
             font_size = 64
 
         drawtext_filters = []
+
+        # First-3s high-contrast visual hook banner at top safe zone
+        if self.settings.video.enable_visual_hook and (plan.visual_hook_banner or "").strip():
+            hook_text = _escape_drawtext(plan.visual_hook_banner.strip())
+            hook_dur = min(
+                float(self.settings.video.visual_hook_duration_sec),
+                max(0.5, float(plan.total_duration_sec or 2.5)),
+            )
+            hook_font_size = max(44, font_size - 10)
+            hook_filter = (
+                f"drawtext=fontfile='{font_file_escaped}':"
+                f"text='{hook_text}':"
+                f"fontcolor=white:"
+                f"fontsize={hook_font_size}:"
+                f"bordercolor=black:"
+                f"borderw=3:"
+                f"box=1:"
+                f"boxcolor=black@0.72:"
+                f"boxborderw=18:"
+                f"x='(w-text_w)/2':"
+                f"y='(h*0.14)':"
+                f"enable='between(t,0,{hook_dur:.2f})'"
+            )
+            drawtext_filters.append(hook_filter)
+
         for cue in plan.cues:
-            safe_text = cue.text.replace("'", "\u2019").replace(":", "\\:")
+            safe_text = _escape_drawtext(cue.text)
             enable_expr = f"between(t,{cue.start_time_sec},{cue.end_time_sec})"
             f_str = (
                 f"drawtext=fontfile='{font_file_escaped}':"
@@ -158,6 +201,15 @@ class VideoRenderer:
         else:
             loop_flag = ["-loop", "1"]
 
+        use_loudnorm = bool(self.settings.video.enable_loudnorm)
+        if use_loudnorm:
+            has_signal = await self._has_audible_audio(str(merged_audio_path))
+            if not has_signal and use_ducking:
+                has_signal = await self._has_audible_audio(str(plan.source_media_path))
+            if not has_signal:
+                logger.info("Skipping loudnorm for pure-silence audio input to prevent AAC NaN frames.")
+                use_loudnorm = False
+
         if use_ducking:
             render_cmd = self._build_ducked_cmd(
                 loop_flag=loop_flag,
@@ -167,9 +219,10 @@ class VideoRenderer:
                 duration=plan.total_duration_sec,
                 video_filter_chain=video_filter_chain,
                 bg_vol=bg_vol,
+                enable_loudnorm=use_loudnorm,
             )
             logger.info(
-                f"Rendering with audio ducking (bg volume: {int(bg_vol * 100)}%) "
+                f"Rendering with audio ducking (bg volume: {int(bg_vol * 100)}%, loudnorm={use_loudnorm}) "
                 f"for {plan.total_duration_sec:.2f}s..."
             )
         else:
@@ -180,9 +233,10 @@ class VideoRenderer:
                 output_path=str(final_video_path),
                 duration=plan.total_duration_sec,
                 video_filter_chain=video_filter_chain,
+                enable_loudnorm=use_loudnorm,
             )
             logger.info(
-                f"Rendering (TTS only, no background audio) "
+                f"Rendering (TTS only, no background audio, loudnorm={use_loudnorm}) "
                 f"for {plan.total_duration_sec:.2f}s..."
             )
 
@@ -195,6 +249,22 @@ class VideoRenderer:
         logger.info(f"Render complete: {final_video_path.name}")
         return str(final_video_path)
 
+    async def _has_audible_audio(self, media_path: str) -> bool:
+        """Return False if media audio is pure digital silence (avoids loudnorm div-by-zero NaN)."""
+        cmd = ["ffmpeg", "-i", media_path, "-af", "volumedetect", "-f", "null", os.devnull]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            _, stderr = await proc.communicate()
+            text = stderr.decode("utf-8", errors="replace") if stderr else ""
+            match = _MAX_VOL_RE.search(text)
+            if not match:
+                return False
+            return float(match.group(1)) > -75.0
+        except Exception:
+            return True
+
     # ── Command builders ──────────────────────────────────────────────────────
 
     def _build_ducked_cmd(
@@ -206,6 +276,7 @@ class VideoRenderer:
         duration: float,
         video_filter_chain: str,
         bg_vol: float,
+        enable_loudnorm: bool = True,
     ) -> list[str]:
         """
         Build FFmpeg command that mixes original video audio (ducked) with TTS.
@@ -213,12 +284,13 @@ class VideoRenderer:
         Filter graph:
           [0:v] → scale/format/drawtext → [v_out]
           [0:a] → volume=bg_vol         → [bg]
-          [1:a] + [bg] → amix           → [a_out]
+          [1:a] + [bg] → amix (+ loudnorm) → [a_out]
         """
+        audio_post = f",{_LOUDNORM_FILTER}" if enable_loudnorm else ""
         filter_complex = (
             f"[0:v]{video_filter_chain}[v_out];"
             f"[0:a]volume={bg_vol}[bg];"
-            f"[1:a][bg]amix=inputs=2:duration=first:dropout_transition=2[a_out]"
+            f"[1:a][bg]amix=inputs=2:duration=first:dropout_transition=2{audio_post}[a_out]"
         )
         return [
             "ffmpeg", "-y",
@@ -245,11 +317,13 @@ class VideoRenderer:
         output_path: str,
         duration: float,
         video_filter_chain: str,
+        enable_loudnorm: bool = True,
     ) -> list[str]:
         """
         Build FFmpeg command using only TTS audio (no background audio).
         Used for image sources or when background audio is disabled.
         """
+        audio_args = ["-af", _LOUDNORM_FILTER] if enable_loudnorm else []
         return [
             "ffmpeg", "-y",
         ] + loop_flag + [
@@ -259,6 +333,7 @@ class VideoRenderer:
             "-map", "1:a",
             "-t", str(duration),
             "-vf", video_filter_chain,
+            *audio_args,
             "-c:v", "libx264",
             "-preset", "fast",
             "-c:a", "aac",
