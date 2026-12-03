@@ -2,6 +2,7 @@
 YouTube Shorts Publisher.
 """
 
+import asyncio
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +15,7 @@ from googleapiclient.http import MediaFileUpload
 
 from src.logger import get_logger
 from src.config import Settings
+from src.agents.publishers import format_comment_status_html_common
 from src.agents.publishers.youtube import YoutubeCaption
 
 logger = get_logger(__name__)
@@ -26,6 +28,8 @@ class YoutubePublisher:
         self.settings = settings
         self.config_dir = Path("config")
         self.token_path = self.config_dir / "youtube_token.json"
+        self.last_comment_posted: Optional[bool] = None
+        self.last_comment_error: Optional[str] = None
         
     def _get_authenticated_service(self):
         """Loads credentials and returns the YouTube API service object."""
@@ -55,6 +59,8 @@ class YoutubePublisher:
         Returns the URL of the published/scheduled video.
         """
         logger.info(f"Uploading to YouTube Shorts: {video_path}")
+        self.last_comment_posted = None
+        self.last_comment_error = None
 
         youtube = self._get_authenticated_service()
 
@@ -111,5 +117,54 @@ class YoutubePublisher:
 
         video_id = response.get("id")
         logger.info(f"Video uploaded successfully! ID: {video_id}")
-        
+
+        first_comment = (getattr(caption, "first_comment", None) or "").strip()
+        if (
+            publish_at is None
+            and video_id
+            and first_comment
+            and self.settings.publishing.youtube.auto_first_comment
+        ):
+            await self.post_first_comment(video_id, first_comment)
+
         return f"https://youtube.com/shorts/{video_id}"
+
+    async def post_first_comment(self, video_id: str, comment_text: str) -> bool:
+        """
+        Post an optional top-level comment on a live YouTube video without failing publication.
+        Requires `https://www.googleapis.com/auth/youtube.force-ssl` scope.
+        """
+        text = (comment_text or "").strip()[:9500]
+        if not text:
+            return False
+        try:
+            youtube = self._get_authenticated_service()
+            body = {
+                "snippet": {
+                    "videoId": video_id,
+                    "topLevelComment": {"snippet": {"textOriginal": text}},
+                }
+            }
+            await asyncio.to_thread(
+                lambda: youtube.commentThreads().insert(part="snippet", body=body).execute()
+            )
+            self.last_comment_posted = True
+            self.last_comment_error = None
+            logger.info(f"Posted YouTube first comment on {video_id}")
+            return True
+        except Exception as exc:
+            self.last_comment_posted = False
+            self.last_comment_error = str(exc)[:180]
+            logger.warning(f"YouTube auto first-comment skipped (non-fatal): {exc}")
+            return False
+
+    def format_comment_status_html(
+        self, caption: YoutubeCaption, scheduled: bool = False
+    ) -> str:
+        """Return an honest HTML status snippet for Telegram post confirmations."""
+        return format_comment_status_html_common(
+            first_comment=getattr(caption, "first_comment", None),
+            posted=self.last_comment_posted,
+            error=self.last_comment_error,
+            scheduled=scheduled,
+        )

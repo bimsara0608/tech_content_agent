@@ -16,6 +16,27 @@ from src.logger import get_logger, set_correlation_id
 logger = get_logger(__name__)
 
 
+_WAITING_STATE_KEYS = (
+    "active_fallback_job",
+    "fallback_needs",
+    "waiting_for_revision",
+    "waiting_for_insight",
+    "waiting_for_schedule_time",
+    "waiting_for_narration_end",
+    "waiting_for_linkedin_metrics",
+    "waiting_for_first_comment",
+)
+
+
+def clear_waiting_states(user_data: dict, keep: str | None = None) -> None:
+    """Clear active conversational input states so replies never route to stale flows."""
+    for key in _WAITING_STATE_KEYS:
+        if key != keep:
+            user_data.pop(key, None)
+    if keep != "active_fallback_job":
+        user_data.pop("fallback_needs", None)
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     Handle the /start command.
@@ -59,7 +80,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if user_id not in authorized_users:
         return  # Silently ignore unauthorized users
 
-    text = update.message.text.strip()
+    text = (update.message.text or "").strip()
     logger.info(f"Received message from {user_id}: {text}")
     
     # We need the job manager to interact with the database
@@ -70,17 +91,62 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     import uuid
     
     job_manager = JobManager(settings)
-    
+
+    # Check if user is submitting a corrected official URL or custom first comment FIRST
+    # (otherwise pasting https://company.com/product would trigger new-video ingestion).
+    if fc_target := context.user_data.get("waiting_for_first_comment"):
+        job_fc, plat_fc, mode_fc = fc_target
+        caption = context.user_data.get(f"caption_{plat_fc}_{job_fc}")
+        if not caption:
+            context.user_data.pop("waiting_for_first_comment", None)
+            await update.message.reply_text("⚠️ Session expired for that caption. Please select the platform again.")
+            return
+
+        if mode_fc == "link_only":
+            from src.agents.publishers import replace_link_in_first_comment
+
+            try:
+                updated_fc = replace_link_in_first_comment(
+                    getattr(caption, "first_comment", None),
+                    new_url=text,
+                    org_or_product=getattr(caption, "title", None),
+                )
+            except ValueError as err:
+                await update.message.reply_text(
+                    f"⚠️ {html.escape(str(err))}\n<i>(Paste the official https://... URL, or send /cancel to abort.)</i>",
+                    parse_mode="HTML",
+                )
+                return
+        else:
+            updated_fc = text.strip()
+            if not updated_fc:
+                await update.message.reply_text("⚠️ First comment cannot be empty (or send /cancel).")
+                return
+
+        caption.first_comment = updated_fc
+        context.user_data[f"caption_{plat_fc}_{job_fc}"] = caption
+        context.user_data[f"fc_status_{plat_fc}_{job_fc}"] = "approved"
+        context.user_data.pop("waiting_for_first_comment", None)
+
+        preview_html, reply_markup = await render_caption_review_message(
+            plat_fc,
+            job_fc,
+            caption,
+            settings,
+            fc_status="approved",
+        )
+        await update.message.reply_text(
+            preview_html,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+        )
+        return
+
     # Check if it looks like a URL
     if text.startswith("http://") or text.startswith("https://"):
         # Clear any dangling conversational states so they don't intercept future messages
-        context.user_data.pop("active_fallback_job", None)
-        context.user_data.pop("fallback_needs", None)
-        context.user_data.pop("waiting_for_revision", None)
-        context.user_data.pop("waiting_for_insight", None)
-        context.user_data.pop("waiting_for_schedule_time", None)
-        context.user_data.pop("waiting_for_narration_end", None)
-        context.user_data.pop("waiting_for_linkedin_metrics", None)
+        clear_waiting_states(context.user_data)
         
         await update.message.reply_text(f"🔍 Analyzing URL...\n{text}")
         
@@ -396,6 +462,8 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     sched_pending = context.user_data.pop("waiting_for_schedule_time", None)
     end_pending = context.user_data.pop("waiting_for_narration_end", None)
     li_metrics_pending = context.user_data.pop("waiting_for_linkedin_metrics", None)
+    fc_pending = context.user_data.pop("waiting_for_first_comment", None)
+    rev_pending = context.user_data.pop("waiting_for_revision", None)
 
     if active_job:
         settings = context.bot_data.get("settings")
@@ -413,6 +481,10 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await update.message.reply_text("🚫 Cancelled narration timing selection.")
     elif li_metrics_pending:
         await update.message.reply_text("🚫 Cancelled LinkedIn metrics entry.")
+    elif fc_pending:
+        await update.message.reply_text("🚫 Cancelled first comment editing.")
+    elif rev_pending:
+        await update.message.reply_text("🚫 Cancelled revision input.")
     else:
         await update.message.reply_text("Nothing to cancel right now!")
 
@@ -528,6 +600,7 @@ async def build_logstats_prompt_payload(settings, user_data: dict, limit: int = 
         return None, None
 
     latest = pubs[0]
+    clear_waiting_states(user_data, keep="waiting_for_linkedin_metrics")
     user_data["waiting_for_linkedin_metrics"] = (int(latest["id"]), None)
     buttons = [
         [
@@ -1268,9 +1341,50 @@ async def process_publishing_pipeline(chat_id: int, context: ContextTypes.DEFAUL
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
 
-def _format_platform_caption_preview(platform: str, caption, revised: bool = False) -> str:
+def platform_supports_first_comment(platform: str, settings) -> bool:
+    """Return True if auto first comment is supported & enabled for `platform`."""
+    if platform == "linkedin":
+        return bool(settings.publishing.linkedin.auto_first_comment)
+    if platform == "youtube":
+        return bool(settings.publishing.youtube.auto_first_comment)
+    return False
+
+
+def _format_first_comment_preview_block(
+    platform: str,
+    caption,
+    settings,
+    fc_status: str = "pending",
+) -> str:
+    if not platform_supports_first_comment(platform, settings):
+        return ""
+    first_comment = (getattr(caption, "first_comment", None) or "").strip()
+    if fc_status == "disabled" or not first_comment:
+        if fc_status == "disabled":
+            return "\n\n💬 <b>Auto First Comment:</b> 🚫 Disabled (will not post)"
+        return "\n\n💬 <b>Auto First Comment:</b> <i>(none — tap Custom 1st Comment or Fix Link to add)</i>"
+    badge = "✅ Approved" if fc_status == "approved" else "⏳ Review Link"
+    return f"\n\n💬 <b>Auto First Comment ({badge}):</b>\n<i>{html.escape(first_comment)}</i>"
+
+
+def _format_platform_caption_preview(
+    platform: str,
+    caption,
+    revised: bool = False,
+    settings=None,
+    fc_status: str = "pending",
+) -> str:
     """Format a safe HTML Telegram preview for YouTube, LinkedIn, or TikTok captions."""
     suffix = " (Revised)" if revised else ""
+    fc_line = (
+        _format_first_comment_preview_block(platform, caption, settings, fc_status=fc_status)
+        if settings is not None
+        else (
+            f"\n\n💬 <b>Auto First Comment:</b>\n<i>{html.escape(getattr(caption, 'first_comment', '') or '')}</i>"
+            if getattr(caption, "first_comment", None)
+            else ""
+        )
+    )
     if platform == "youtube":
         tags = getattr(caption, "tags", None) or []
         tags_line = (
@@ -1284,14 +1398,9 @@ def _format_platform_caption_preview(platform: str, caption, revised: bool = Fal
             f"<b>Title:</b> {html.escape(caption.title)}\n\n"
             f"<b>Description:</b>\n{html.escape(caption.description)}"
             f"{tags_line}"
+            f"{fc_line}"
         )
     if platform == "linkedin":
-        first_comment = getattr(caption, "first_comment", None)
-        fc_line = (
-            f"\n\n💬 <b>Auto First Comment:</b>\n<i>{html.escape(first_comment)}</i>"
-            if first_comment
-            else ""
-        )
         return (
             f"📎 <b>LinkedIn Post{suffix}</b>\n"
             f"─────────────────────────────\n"
@@ -1304,6 +1413,31 @@ def _format_platform_caption_preview(platform: str, caption, revised: bool = Fal
         f"─────────────────────────────\n"
         f"{html.escape(str(caption))}"
     )
+
+
+async def render_caption_review_message(
+    platform: str,
+    job_id: str,
+    caption,
+    settings,
+    fc_status: str = "pending",
+    revised: bool = False,
+):
+    """Build complete preview HTML + Stage 1 (first-comment choice) or Stage 2 (publish) buttons."""
+    caption_text = _format_platform_caption_preview(
+        platform,
+        caption,
+        revised=revised,
+        settings=settings,
+        fc_status=fc_status,
+    )
+    slot_footer, reply_markup = await _build_caption_review_controls(
+        platform,
+        job_id,
+        settings,
+        fc_status=fc_status,
+    )
+    return caption_text + slot_footer, reply_markup
 
 
 async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFAULT_TYPE, job_id: str, platform: str, message_id_to_edit: int):
@@ -1342,14 +1476,12 @@ async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFA
             agent = YoutubeCaptionAgent(settings)
             caption = await agent.generate_caption(spec)
             context.user_data[f"caption_{platform}_{job_id}"] = caption
-            caption_text = _format_platform_caption_preview(platform, caption)
         elif platform == "tiktok":
             from src.agents.publishers.tiktok import TiktokCaptionAgent
             from src.agents.llm_client import LLMClient
             agent = TiktokCaptionAgent(LLMClient(settings))
             caption = await agent.generate_caption(spec)
             context.user_data[f"caption_{platform}_{job_id}"] = caption
-            caption_text = _format_platform_caption_preview(platform, caption)
         elif platform == "linkedin":
             from src.agents.publishers.linkedin import LinkedinCaptionAgent
             import aiosqlite
@@ -1388,7 +1520,6 @@ async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFA
                 ),
             )
             context.user_data[f"caption_{platform}_{job_id}"] = caption
-            caption_text = _format_platform_caption_preview(platform, caption)
         else:
             await context.bot.edit_message_text(
                 chat_id=chat_id, message_id=message_id_to_edit, text=f"⚠️ Platform {platform} not fully implemented yet."
@@ -1397,13 +1528,22 @@ async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFA
             await job_manager.update_job_state(job_id, JobState.WAITING_PLATFORM_SELECTION)
             return
 
-        slot_footer, reply_markup = await _build_caption_review_controls(platform, job_id, settings)
+        fc_status = "pending" if platform_supports_first_comment(platform, settings) else "approved"
+        context.user_data[f"fc_status_{platform}_{job_id}"] = fc_status
+        full_text, reply_markup = await render_caption_review_message(
+            platform,
+            job_id,
+            caption,
+            settings,
+            fc_status=fc_status,
+        )
         await context.bot.edit_message_text(
             chat_id=chat_id,
             message_id=message_id_to_edit,
-            text=caption_text + slot_footer,
+            text=full_text,
             parse_mode="HTML",
             reply_markup=reply_markup,
+            disable_web_page_preview=True,
         )
         
     except Exception as e:
@@ -1415,10 +1555,33 @@ async def generate_caption_for_platform(chat_id: int, context: ContextTypes.DEFA
             chat_id=chat_id, message_id=message_id_to_edit, text=f"❌ Failed to generate caption:\n{error_text}"
         )
 
-async def _build_caption_review_controls(platform: str, job_id: str, settings):
-    """Build schedule-slot footer text and review/publish inline keyboard."""
+async def _build_caption_review_controls(
+    platform: str,
+    job_id: str,
+    settings,
+    fc_status: str = "approved",
+):
+    """Build schedule-slot footer text and Stage 1 (first-comment choice) or Stage 2 (publish) keyboard."""
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     from src.scheduler import PublishScheduler
+
+    if platform_supports_first_comment(platform, settings) and fc_status == "pending":
+        footer = "\n\n👇 <b>First comment check:</b> verify any link above, then pick an option below:"
+        keyboard = [
+            [
+                InlineKeyboardButton("✅ Approve 1st Comment", callback_data=f"fc-ok-{platform}_{job_id}"),
+                InlineKeyboardButton("🔗 Fix Link Only", callback_data=f"fc-link-{platform}_{job_id}"),
+            ],
+            [
+                InlineKeyboardButton("💬 Custom 1st Comment", callback_data=f"fc-custom-{platform}_{job_id}"),
+                InlineKeyboardButton("🚫 No 1st Comment", callback_data=f"fc-none-{platform}_{job_id}"),
+            ],
+            [
+                InlineKeyboardButton("✏️ Revise Caption", callback_data=f"revise-caption-{platform}_{job_id}"),
+                InlineKeyboardButton("🔙 Back to Platforms", callback_data=f"back-to-platforms_{job_id}"),
+            ],
+        ]
+        return footer, InlineKeyboardMarkup(keyboard)
 
     slot_footer = ""
     best_btn_label = "⏰ Best Time"
@@ -1439,10 +1602,16 @@ async def _build_caption_review_controls(platform: str, job_id: str, settings):
             InlineKeyboardButton("🗓️ Pick Time", callback_data=f"sched-pick-{platform}_{job_id}"),
             InlineKeyboardButton("✏️ Revise Caption", callback_data=f"revise-caption-{platform}_{job_id}"),
         ],
-        [
-            InlineKeyboardButton("🔙 Back to Platforms", callback_data=f"back-to-platforms_{job_id}"),
-        ],
     ]
+    if platform_supports_first_comment(platform, settings):
+        keyboard.append([
+            InlineKeyboardButton("💬 Edit 1st Comment", callback_data=f"fc-reopen-{platform}_{job_id}"),
+            InlineKeyboardButton("🔙 Back to Platforms", callback_data=f"back-to-platforms_{job_id}"),
+        ])
+    else:
+        keyboard.append([
+            InlineKeyboardButton("🔙 Back to Platforms", callback_data=f"back-to-platforms_{job_id}"),
+        ])
     return slot_footer, InlineKeyboardMarkup(keyboard)
 
 
@@ -1524,10 +1693,12 @@ async def process_platform_schedule(
             except Exception as analytics_exc:
                 logger.warning(f"Failed to schedule analytics checkpoints for YouTube native: {analytics_exc}")
 
+            yt_fc_note = publisher.format_comment_status_html(caption, scheduled=True)
             confirm_msg = (
                 f"📅 <b>YouTube Short Scheduled!</b> (Queue <code>#{sched_id}</code>)\n"
                 f"⏰ <b>Releases:</b> <code>{html.escape(local_display)}</code>\n"
-                f"🔒 Uploaded as Private via YouTube native <code>publishAt</code>\n"
+                f"🔒 Uploaded as Private via YouTube native <code>publishAt</code>"
+                f"{yt_fc_note}\n"
                 f"🔗 {html.escape(url)}\n\n"
                 f"Use /queue anytime to inspect or manage scheduled posts."
             )
@@ -1597,7 +1768,8 @@ async def process_platform_publish(chat_id: int, context: ContextTypes.DEFAULT_T
             from src.publishers.youtube_publisher import YoutubePublisher
             publisher = YoutubePublisher(settings)
             url = await publisher.upload_video(video_path, caption)
-            success_msg = f"✅ <b>Posted to YouTube Shorts!</b>\n🔗 {html.escape(url)}"
+            fc_note = publisher.format_comment_status_html(caption)
+            success_msg = f"✅ <b>Posted to YouTube Shorts!</b>{fc_note}\n🔗 {html.escape(url)}"
         elif platform == "tiktok":
             from src.publishers.tiktok_publisher import TiktokPublisher
             publisher = TiktokPublisher(settings)
@@ -1691,7 +1863,6 @@ async def process_caption_revision(
             agent = YoutubeCaptionAgent(settings)
             revised_caption = await agent.revise_caption(current_caption, instructions)
             context.user_data[f"caption_{platform}_{job_id}"] = revised_caption
-            caption_text = _format_platform_caption_preview(platform, revised_caption, revised=True)
         elif platform == "tiktok":
             from src.agents.editorial import EditorialAgent
             from src.agents.llm_client import LLMClient
@@ -1702,21 +1873,31 @@ async def process_caption_revision(
             agent = TiktokCaptionAgent(LLMClient(settings))
             revised_caption = await agent.revise_caption(spec, current_caption, instructions)
             context.user_data[f"caption_{platform}_{job_id}"] = revised_caption
-            caption_text = _format_platform_caption_preview(platform, revised_caption, revised=True)
         elif platform == "linkedin":
             from src.agents.publishers.linkedin import LinkedinCaptionAgent
             agent = LinkedinCaptionAgent(settings)
             revised_caption = await agent.revise_caption(current_caption, instructions)
             context.user_data[f"caption_{platform}_{job_id}"] = revised_caption
-            caption_text = _format_platform_caption_preview(platform, revised_caption, revised=True)
         else:
             raise NotImplementedError(f"Caption revision for {platform} not implemented.")
-            
-        slot_footer, reply_markup = await _build_caption_review_controls(platform, job_id, settings)
+
+        fc_status = context.user_data.get(
+            f"fc_status_{platform}_{job_id}",
+            "pending" if platform_supports_first_comment(platform, settings) else "approved",
+        )
+        full_text, reply_markup = await render_caption_review_message(
+            platform,
+            job_id,
+            revised_caption,
+            settings,
+            fc_status=fc_status,
+            revised=True,
+        )
         await status_msg.edit_text(
-            caption_text + slot_footer,
+            full_text,
             parse_mode="HTML",
             reply_markup=reply_markup,
+            disable_web_page_preview=True,
         )
         
     except Exception as e:

@@ -370,14 +370,10 @@ class LinkedinPublisher:
 
     def format_comment_status_html(self, caption: LinkedinCaption) -> str:
         """Return an honest HTML status snippet for Telegram post confirmations."""
-        first_comment = (getattr(caption, "first_comment", None) or "").strip()
-        if not first_comment or self.last_comment_posted is None:
-            return ""
-        if self.last_comment_posted:
-            return "\n💬 First comment posted automatically."
-        err_note = f" ({html.escape(self.last_comment_error)})" if self.last_comment_error else ""
-        return (
-            f"\n⚠️ <b>Auto first comment skipped</b>{err_note}\n"
-            f"<b>Tap to copy first comment:</b>\n"
-            f"<pre>{html.escape(first_comment)}</pre>"
+        from src.agents.publishers import format_comment_status_html_common
+
+        return format_comment_status_html_common(
+            first_comment=getattr(caption, "first_comment", None),
+            posted=self.last_comment_posted,
+            error=self.last_comment_error,
         )

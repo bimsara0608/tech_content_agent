@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import re
 from typing import Optional
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel, Field
@@ -23,6 +24,112 @@ from src.config import Settings
 from src.logger import get_logger
 
 logger = get_logger(__name__)
+
+_BLOCKED_SOCIAL_HOSTS = {
+    "instagram.com",
+    "tiktok.com",
+    "youtube.com",
+    "youtu.be",
+    "facebook.com",
+    "fb.watch",
+    "linkedin.com",
+    "x.com",
+    "twitter.com",
+    "reddit.com",
+    "pinterest.com",
+    "threads.net",
+    "wikipedia.org",
+    "vertexaisearch.cloud.google.com",
+}
+
+_LOWER_PRIORITY_AGGREGATORS = {
+    "techcrunch.com",
+    "theverge.com",
+    "wired.com",
+    "engadget.com",
+    "forbes.com",
+    "bloomberg.com",
+    "reuters.com",
+    "medium.com",
+    "substack.com",
+    "news.ycombinator.com",
+    "gizmodo.com",
+    "arstechnica.com",
+    "newatlas.com",
+    "interestingengineering.com",
+    "hackaday.com",
+}
+
+
+def _extract_host(url: str | None) -> str:
+    if not url:
+        return ""
+    try:
+        host = (urlparse(str(url).strip()).netloc or "").lower()
+        return host[4:] if host.startswith("www.") else host
+    except Exception:
+        return ""
+
+
+def is_social_or_blocked_url(url: str | None) -> bool:
+    """Return True if URL points to a social-media post, video platform, or redirect wrapper."""
+    host = _extract_host(url)
+    if not host:
+        return True
+    return any(host == blocked or host.endswith(f".{blocked}") for blocked in _BLOCKED_SOCIAL_HOSTS)
+
+
+def _select_best_official_url(
+    candidate_urls: list[str],
+    llm_pick: Optional[str] = None,
+    org_name: Optional[str] = None,
+    product_hint: Optional[str] = None,
+) -> Optional[str]:
+    """Rank search result URLs to pick the most likely official company or product page."""
+    ordered: list[str] = []
+    for u in ([llm_pick] if llm_pick else []) + list(candidate_urls or []):
+        cleaned = str(u or "").strip()
+        if cleaned.startswith(("http://", "https://")) and cleaned not in ordered:
+            ordered.append(cleaned)
+
+    valid = [u for u in ordered if not is_social_or_blocked_url(u)]
+    if not valid:
+        return None
+
+    org_tokens = [
+        t for t in re.findall(r"[a-z0-9]{3,}", (org_name or "").lower())
+        if t not in ("inc", "corp", "ltd", "llc", "gmbh", "labs", "robotics", "tech", "official")
+    ]
+    hint_tokens = [
+        t for t in re.findall(r"[a-z0-9]{3,}", (product_hint or "").lower())
+        if t not in ("the", "and", "for", "with", "this", "official", "product", "page")
+    ][:5]
+
+    def _score(url: str) -> tuple[int, int]:
+        parsed = urlparse(url)
+        host = _extract_host(url)
+        path = (parsed.path or "").lower()
+        score = 0
+        if llm_pick and url == llm_pick.strip():
+            score += 25
+        if any(host == agg or host.endswith(f".{agg}") for agg in _LOWER_PRIORITY_AGGREGATORS):
+            score -= 40
+        for tok in org_tokens:
+            if tok in host:
+                score += 45
+            elif tok in path:
+                score += 15
+        for tok in hint_tokens:
+            if tok in host or tok in path:
+                score += 12
+        if any(seg in path for seg in ("/product", "/products", "/solutions", "/platform", "/technology")):
+            score += 15
+        if host == "github.com" and len([p for p in path.split("/") if p]) >= 2:
+            score += 20
+        # Prefer shallower, cleaner canonical paths among ties
+        return (score, -len(path))
+
+    return max(valid, key=_score)
 
 
 class ResearchReport(BaseModel):
@@ -37,6 +144,10 @@ class ResearchReport(BaseModel):
         None,
         description="Verified manufacturer, lab, or developer organization if found in search.",
     )
+    official_product_url: Optional[str] = Field(
+        None,
+        description="Verified official company or product page URL found via web search (never the social reel URL).",
+    )
     source_urls: list[str] = Field(default_factory=list)
     summary: str = Field(
         default="",
@@ -46,12 +157,19 @@ class ResearchReport(BaseModel):
 
     def to_prompt_block(self) -> str:
         """Render the research findings into a clean prompt context block."""
-        if not self.verified_facts and not self.summary and not self.official_creator_or_org:
+        if not (
+            self.verified_facts
+            or self.summary
+            or self.official_creator_or_org
+            or self.official_product_url
+        ):
             return ""
 
         lines = ["=== VERIFIED WEB RESEARCH (USE FOR FACTUAL ACCURACY) ==="]
         if self.official_creator_or_org:
             lines.append(f"Verified Creator/Organization: {self.official_creator_or_org}")
+        if self.official_product_url:
+            lines.append(f"Official Product/Company URL: {self.official_product_url}")
         if self.summary:
             lines.append(f"Product/Tech Summary: {self.summary}")
         if self.verified_facts:
@@ -76,6 +194,13 @@ class _SynthesizedResearch(BaseModel):
     official_creator_or_org: Optional[str] = Field(
         None,
         description="Official manufacturer, research lab, or creator found in snippets, else null.",
+    )
+    official_product_url: Optional[str] = Field(
+        None,
+        description=(
+            "Exact official company or product page URL copied verbatim from the snippets/results "
+            "(NEVER Instagram/TikTok/YouTube/Facebook/LinkedIn video links). Return null if absent."
+        ),
     )
     summary: str = Field(
         description="2-3 sentence plain summary grounded strictly in the search snippets."
@@ -154,17 +279,93 @@ class ProductResearchAgent:
 
         # Tier 1: Gemini Google Search Grounding (if GEMINI_API_KEY is configured)
         gemini_key = getattr(self.settings, "gemini_api_key", "")
+        report: Optional[ResearchReport] = None
         if gemini_key:
             report = await self._search_with_gemini_grounding(queries, gemini_key)
-            if report and (report.verified_facts or report.summary):
-                return report
 
         # Tier 2: Zero-key DuckDuckGo web search via ddgs
-        snippets = await self._search_ddgs(queries)
-        if not snippets:
-            return ResearchReport(queries_run=queries, provider="ddgs_empty")
+        if not report or not (report.verified_facts or report.summary):
+            snippets = await self._search_ddgs(queries)
+            if not snippets:
+                return ResearchReport(queries_run=queries, provider="ddgs_empty")
+            report = await self._synthesize_snippets(
+                queries,
+                snippets,
+                product_hint=f"{source_title or ''} {user_insight or ''}".strip(),
+            )
 
-        return await self._synthesize_snippets(queries, snippets)
+        # Ensure an official company/product URL is attached & verified if missing
+        if not report.official_product_url:
+            report = await self._enrich_official_product_url(
+                report,
+                source_title=source_title,
+                user_insight=user_insight,
+            )
+        return report
+
+    async def _resolve_and_verify_url(self, url: str) -> Optional[str]:
+        """Resolve grounding redirects and verify the URL doesn't 404 or point to social media."""
+        raw = str(url or "").strip()
+        if not raw.startswith(("http://", "https://")):
+            return None
+
+        is_redirect_wrapper = "vertexaisearch.cloud.google.com" in _extract_host(raw)
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=5.0) as client:
+                resp = await client.head(raw, headers={"User-Agent": "Mozilla/5.0"})
+                if resp.status_code in (403, 405):
+                    resp = await client.get(raw, headers={"User-Agent": "Mozilla/5.0"})
+                final_url = str(resp.url)
+                if resp.status_code >= 400:
+                    return None
+                if is_social_or_blocked_url(final_url):
+                    return None
+                return final_url
+        except Exception:
+            if is_redirect_wrapper or is_social_or_blocked_url(raw):
+                return None
+            return raw
+
+    async def _enrich_official_product_url(
+        self,
+        report: ResearchReport,
+        source_title: Optional[str] = None,
+        user_insight: Optional[str] = None,
+    ) -> ResearchReport:
+        """Pick or look up an official company/product page URL when not yet verified."""
+        hint = f"{report.official_creator_or_org or ''} {source_title or ''} {user_insight or ''}".strip()
+        candidate = _select_best_official_url(
+            report.source_urls,
+            org_name=report.official_creator_or_org,
+            product_hint=hint,
+        )
+        if candidate:
+            verified = await self._resolve_and_verify_url(candidate)
+            if verified:
+                report.official_product_url = verified
+                return report
+
+        if report.official_creator_or_org or report.queries_run:
+            base_term = report.official_creator_or_org or report.queries_run[0]
+            official_query = f"{base_term} official website product".strip()[:100]
+            try:
+                extra_snippets = await self._search_ddgs([official_query])
+                extra_urls = [s["url"] for s in extra_snippets if s.get("url")]
+                best_extra = _select_best_official_url(
+                    extra_urls,
+                    org_name=report.official_creator_or_org,
+                    product_hint=hint,
+                )
+                if best_extra:
+                    verified = await self._resolve_and_verify_url(best_extra)
+                    if verified:
+                        report.official_product_url = verified
+                        if verified not in report.source_urls:
+                            report.source_urls = [verified] + report.source_urls[:4]
+            except Exception as exc:
+                logger.debug(f"Official URL enrichment search skipped: {exc}")
+
+        return report
 
     async def _plan_queries(
         self,
@@ -236,29 +437,45 @@ class ProductResearchAgent:
             parts = (candidates[0].get("content") or {}).get("parts") or []
             text = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
             grounding_meta = candidates[0].get("groundingMetadata") or {}
-            urls = []
+            raw_urls = []
             for chunk in grounding_meta.get("groundingChunks") or []:
                 web = chunk.get("web") or {}
                 if web.get("uri"):
-                    urls.append(web["uri"])
+                    raw_urls.append(web["uri"])
+
+            resolved_urls: list[str] = []
+            for u in raw_urls[:6]:
+                final_u = await self._resolve_and_verify_url(u)
+                if final_u and final_u not in resolved_urls:
+                    resolved_urls.append(final_u)
 
             if not text:
                 return None
 
             synth = await self.llm.generate_structured(
                 system_prompt=(
-                    "Extract verified technical facts, official creator/organization, and a 2-3 sentence "
-                    "summary strictly from the supplied grounded text."
+                    "Extract verified technical facts, official creator/organization, a 2-3 sentence summary, "
+                    "and (if explicitly present among the URLs) the official product/company URL strictly from the text."
                 ),
-                user_prompt=text,
+                user_prompt=(
+                    f"{text}\n\nVerified Reference URLs:\n"
+                    + ("\n".join(resolved_urls) if resolved_urls else "None")
+                ),
                 response_model=_SynthesizedResearch,
                 model_override=self.settings.llm_api.fallback_model or None,
+            )
+            official_url = _select_best_official_url(
+                resolved_urls,
+                llm_pick=synth.official_product_url,
+                org_name=synth.official_creator_or_org,
+                product_hint=" ".join(queries),
             )
             return ResearchReport(
                 queries_run=queries,
                 verified_facts=synth.verified_facts,
                 official_creator_or_org=synth.official_creator_or_org,
-                source_urls=list(dict.fromkeys(urls))[:5],
+                official_product_url=official_url,
+                source_urls=resolved_urls[:5],
                 summary=synth.summary,
                 provider="gemini_grounding",
             )
@@ -314,7 +531,12 @@ class ProductResearchAgent:
 
         return await asyncio.to_thread(_run_sync)
 
-    async def _synthesize_snippets(self, queries: list[str], snippets: list[dict]) -> ResearchReport:
+    async def _synthesize_snippets(
+        self,
+        queries: list[str],
+        snippets: list[dict],
+        product_hint: str = "",
+    ) -> ResearchReport:
         snippet_text = "\n\n".join(
             f"[{i}] {s['title']}\nURL: {s['url']}\nSnippet: {s['body']}"
             for i, s in enumerate(snippets[:8], start=1)
@@ -324,7 +546,9 @@ class ProductResearchAgent:
             "STRICT RULES:\n"
             "1. ONLY include specs, names, numbers, and capabilities explicitly present in the snippets.\n"
             "2. Never invent specs or extrapolate unstated claims.\n"
-            "3. Extract up to 6 crisp, useful facts and the official creator/organization if clear."
+            "3. Extract up to 6 crisp, useful facts and the official creator/organization if clear.\n"
+            "4. For `official_product_url`, pick ONLY the official manufacturer/company/project page URL "
+            "explicitly listed above (never Instagram/TikTok/YouTube/Facebook/LinkedIn links); return null if none."
         )
         synth = await self.llm.generate_structured(
             system_prompt=system_prompt,
@@ -332,12 +556,21 @@ class ProductResearchAgent:
             response_model=_SynthesizedResearch,
             model_override=self.settings.llm_api.fallback_model or None,
         )
-        urls = [s["url"] for s in snippets if s.get("url")][:5]
+        urls = [s["url"] for s in snippets if s.get("url")][:6]
+        picked_url = _select_best_official_url(
+            urls,
+            llm_pick=synth.official_product_url,
+            org_name=synth.official_creator_or_org,
+            product_hint=product_hint or " ".join(queries),
+        )
+        if picked_url:
+            picked_url = await self._resolve_and_verify_url(picked_url)
         return ResearchReport(
             queries_run=queries,
             verified_facts=synth.verified_facts,
             official_creator_or_org=synth.official_creator_or_org,
-            source_urls=urls,
+            official_product_url=picked_url,
+            source_urls=urls[:5],
             summary=synth.summary,
             provider="ddgs",
         )

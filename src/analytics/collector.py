@@ -221,13 +221,17 @@ class AnalyticsCollector:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.db_path = Path(settings.paths.db_file)
+        self._schema_ready = False
 
     def ensure_schema(self) -> None:
         """Ensure base, V2, and Phase 2 scheduler/analytics tables exist."""
+        if self._schema_ready and self.db_path.exists():
+            return
         if not self.db_path.exists():
             init_database(self.db_path)
             run_v2_migration(self.db_path)
         run_phase2_migration(self.db_path)
+        self._schema_ready = True
 
     def _checkpoints_for_platform(self, platform: str) -> list[int]:
         cfg = self.settings.analytics

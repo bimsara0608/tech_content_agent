@@ -233,6 +233,7 @@ class YouTubePublishConfig(BaseModel):
     shorts_hashtag: bool = True
     max_title_length: int = 100
     max_description_length: int = 5000
+    auto_first_comment: bool = True
 
 
 class LinkedInPublishConfig(BaseModel):

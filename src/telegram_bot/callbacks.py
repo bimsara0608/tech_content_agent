@@ -11,13 +11,22 @@ import html
 
 from telegram import Update
 from telegram.ext import ContextTypes
-import asyncio
 
 from src.logger import get_logger, set_correlation_id
 from src.state.machine import JobState
 from src.telegram_bot.job_manager import JobManager
 
 logger = get_logger(__name__)
+
+
+async def _safe_edit_message_text(query, text: str, **kwargs) -> None:
+    """Edit callback message text, ignoring harmless 'Message is not modified' errors."""
+    try:
+        await query.edit_message_text(text=text, **kwargs)
+    except Exception as exc:
+        if "message is not modified" in str(exc).lower():
+            return
+        raise
 
 # Map short codes to actual voice names to fit within Telegram's 64-byte callback_data limit
 VOICE_MAP = {
@@ -36,8 +45,11 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     """
     query = update.callback_query
     
-    # Answer the query to stop the loading animation on the button
-    await query.answer()
+    # Answer the query cleanly (stale queries after restart shouldn't abort handling)
+    try:
+        await query.answer()
+    except Exception:
+        pass
     
     # Callback data is in the format "action_jobid" (e.g., "approve_123456")
     data = query.data
@@ -62,8 +74,11 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     job_manager = JobManager(settings)
     
     if action.startswith("trimend-"):
+        from src.telegram_bot.handlers import clear_waiting_states
+
         trim_raw = action.split("-", 1)[1]
         if trim_raw == "custom":
+            clear_waiting_states(context.user_data, keep="waiting_for_narration_end")
             context.user_data["waiting_for_narration_end"] = job_id
             await query.edit_message_text(
                 text=(
@@ -204,11 +219,79 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await generate_caption_for_platform(query.message.chat_id, context, job_id, platform, query.message.message_id)
         
     elif action == "back-to-platforms":
-        from src.telegram_bot.handlers import process_publishing_pipeline
-        context.user_data.pop("waiting_for_schedule_time", None)
+        from src.telegram_bot.handlers import clear_waiting_states, process_publishing_pipeline
+        clear_waiting_states(context.user_data)
         await query.message.delete()
         await process_publishing_pipeline(query.message.chat_id, context, job_id)
         
+    elif action.startswith("fc-ok-") or action.startswith("fc-none-") or action.startswith("fc-reopen-"):
+        from src.telegram_bot.handlers import clear_waiting_states, render_caption_review_message
+
+        platform = action.rsplit("-", 1)[-1]
+        clear_waiting_states(context.user_data)
+        caption = context.user_data.get(f"caption_{platform}_{job_id}")
+        if not caption:
+            await _safe_edit_message_text(query, "❌ Caption expired in session. Please select the platform again.")
+            return
+
+        if action.startswith("fc-none-"):
+            caption.first_comment = None
+            fc_status = "disabled"
+        elif action.startswith("fc-reopen-"):
+            fc_status = "pending"
+        else:
+            fc_status = "approved"
+
+        context.user_data[f"caption_{platform}_{job_id}"] = caption
+        context.user_data[f"fc_status_{platform}_{job_id}"] = fc_status
+        full_text, reply_markup = await render_caption_review_message(
+            platform,
+            job_id,
+            caption,
+            settings,
+            fc_status=fc_status,
+        )
+        await _safe_edit_message_text(
+            query,
+            text=full_text,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+        )
+
+    elif action.startswith("fc-link-") or action.startswith("fc-custom-"):
+        from src.telegram_bot.handlers import clear_waiting_states
+
+        platform = action.rsplit("-", 1)[-1]
+        caption = context.user_data.get(f"caption_{platform}_{job_id}")
+        if not caption:
+            await _safe_edit_message_text(query, "❌ Caption expired in session. Please select the platform again.")
+            return
+
+        clear_waiting_states(context.user_data, keep="waiting_for_first_comment")
+        if action.startswith("fc-link-"):
+            context.user_data["waiting_for_first_comment"] = (job_id, platform, "link_only")
+            existing_fc = (getattr(caption, "first_comment", None) or "").strip()
+            existing_block = (
+                f"\n\n<b>Current comment:</b>\n<i>{html.escape(existing_fc)}</i>"
+                if existing_fc
+                else ""
+            )
+            prompt_text = (
+                f"🔗 <b>Replace Official Link ({html.escape(platform.upper())})</b>\n\n"
+                "Reply with the correct official company or product URL (e.g. <code>https://company.com/product</code>).\n"
+                "I will replace only the link inside the first comment and keep the rest of the message."
+                f"{existing_block}\n\n<i>(Or send /cancel to abort.)</i>"
+            )
+        else:
+            context.user_data["waiting_for_first_comment"] = (job_id, platform, "full_custom")
+            prompt_text = (
+                f"💬 <b>Custom First Comment ({html.escape(platform.upper())})</b>\n\n"
+                "Reply with the exact first comment text you want posted "
+                "(include your link if needed).\n\n<i>(Or send /cancel to abort.)</i>"
+            )
+        await _safe_edit_message_text(query, text=prompt_text, parse_mode="HTML", disable_web_page_preview=True)
+
     elif action.startswith("approve-caption-") or action.startswith("post-now-"):
         platform = action.rsplit("-", 1)[-1]
         from src.telegram_bot.handlers import process_platform_publish
@@ -232,8 +315,11 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         )
 
     elif action.startswith("sched-pick-"):
+        from src.telegram_bot.handlers import clear_waiting_states
+
         platform = action.rsplit("-", 1)[-1]
         tz_name = settings.scheduling.timezone
+        clear_waiting_states(context.user_data, keep="waiting_for_schedule_time")
         context.user_data["waiting_for_schedule_time"] = (job_id, platform)
         safe_orig = html.escape(query.message.text or "")
         await query.edit_message_text(
@@ -271,10 +357,14 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             )
 
     elif action.startswith("logstats-"):
+        from src.telegram_bot.handlers import clear_waiting_states
+
         pub_id = int(action.split("-", 1)[1])
         task_id = int(job_id) if job_id.isdigit() and int(job_id) > 0 else None
+        clear_waiting_states(context.user_data, keep="waiting_for_linkedin_metrics")
         context.user_data["waiting_for_linkedin_metrics"] = (pub_id, task_id)
-        await query.edit_message_text(
+        await _safe_edit_message_text(
+            query,
             text=(
                 f"📝 <b>Logging LinkedIn Stats for Publication #{pub_id}</b>\n\n"
                 "Reply in chat with: <code>impressions reactions comments</code>\n"
@@ -290,13 +380,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await AnalyticsCollector(settings)._mark_task_status(
             task_id, "skipped", error="Skipped by user"
         )
-        await query.edit_message_text("⏭️ Skipped LinkedIn analytics check-in for this checkpoint.")
+        await _safe_edit_message_text(query, "⏭️ Skipped LinkedIn analytics check-in for this checkpoint.")
 
     elif action == "syncyt":
         from src.analytics import AnalyticsCollector
         from src.telegram_bot.handlers import build_analytics_response
 
-        await query.edit_message_text("🔄 Syncing YouTube Shorts metrics...")
+        await _safe_edit_message_text(query, "🔄 Syncing YouTube Shorts metrics...")
         collector = AnalyticsCollector(settings)
         await collector.backfill_from_scheduled_posts()
         res = await collector.sync_youtube_publications()
@@ -305,7 +395,8 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             f"{res['skipped']} skipped, {res['failed']} failed."
         )
         digest_html, keyboard = await build_analytics_response(settings, use_llm=False, header_note=note)
-        await query.edit_message_text(
+        await _safe_edit_message_text(
+            query,
             text=digest_html,
             parse_mode="HTML",
             reply_markup=keyboard,
@@ -315,13 +406,14 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     elif action == "aiopt":
         from src.telegram_bot.handlers import build_analytics_response
 
-        await query.edit_message_text("🧠 Generating AI strategy rules from your metrics...")
+        await _safe_edit_message_text(query, "🧠 Generating AI strategy rules from your metrics...")
         digest_html, keyboard = await build_analytics_response(
             settings,
             use_llm=True,
             header_note="🧠 <b>AI Strategy Synthesis Updated</b>",
         )
-        await query.edit_message_text(
+        await _safe_edit_message_text(
+            query,
             text=digest_html,
             parse_mode="HTML",
             reply_markup=keyboard,
@@ -333,13 +425,15 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
         msg, keyboard = await build_logstats_prompt_payload(settings, context.user_data, limit=5)
         if not msg:
-            await query.edit_message_text("📭 No published LinkedIn posts found yet.")
+            await _safe_edit_message_text(query, "📭 No published LinkedIn posts found yet.")
         else:
-            await query.edit_message_text(msg, parse_mode="HTML", reply_markup=keyboard)
+            await _safe_edit_message_text(query, msg, parse_mode="HTML", reply_markup=keyboard)
 
     elif action.startswith("revise-caption-"):
+        from src.telegram_bot.handlers import clear_waiting_states
+
         platform = action.split("-")[2]
-        context.user_data.pop("waiting_for_schedule_time", None)
+        clear_waiting_states(context.user_data, keep="waiting_for_revision")
         safe_orig = html.escape(query.message.text or "")
 
         await query.edit_message_text(

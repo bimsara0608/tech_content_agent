@@ -286,9 +286,13 @@ class PublishScheduler:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.db_path = settings.paths.db_file
+        self._schema_ready = False
 
     def ensure_schema(self) -> None:
+        if self._schema_ready and Path(self.db_path).exists():
+            return
         run_phase2_migration(self.db_path)
+        self._schema_ready = True
 
     async def get_next_best_slot(self, platform: str, now_utc: Optional[datetime] = None) -> tuple[datetime, str]:
         """Compute the next non-colliding peak slot for `platform`."""
@@ -451,8 +455,9 @@ class PublishScheduler:
                 await db.commit()
 
         for nat in native_due:
+            fc_status_note = ""
             try:
-                from src.analytics import AnalyticsCollector
+                from src.analytics import AnalyticsCollector, extract_youtube_video_id
 
                 await AnalyticsCollector(self.settings).record_publication(
                     job_id=nat["job_id"],
@@ -462,15 +467,24 @@ class PublishScheduler:
                     published_at_utc=nat.get("scheduled_at_utc") or now_str,
                     privacy_status="public",
                 )
+                cap_obj = deserialize_caption("youtube", nat.get("caption_json") or "{}")
+                fc_text = (getattr(cap_obj, "first_comment", None) or "").strip()
+                yt_id = extract_youtube_video_id(nat.get("platform_url"))
+                if fc_text and yt_id and self.settings.publishing.youtube.auto_first_comment:
+                    from src.publishers.youtube_publisher import YoutubePublisher
+
+                    yt_pub = YoutubePublisher(self.settings)
+                    await yt_pub.post_first_comment(yt_id, fc_text)
+                    fc_status_note = yt_pub.format_comment_status_html(cap_obj)
             except Exception as e:
-                logger.warning(f"Failed to sync analytics publication record for native YouTube post: {e}")
+                logger.warning(f"Failed post-release sync for native YouTube post: {e}")
 
             if bot is not None:
                 try:
                     await bot.send_message(
                         chat_id=nat["chat_id"],
                         text=(
-                            f"⏰ <b>Scheduled YouTube Short is now LIVE!</b>\n"
+                            f"⏰ <b>Scheduled YouTube Short is now LIVE!</b>{fc_status_note}\n"
                             f"Job: <code>{html.escape(nat['job_id'][-8:])}</code>\n"
                             f"🔗 {html.escape(nat.get('platform_url') or '')}"
                         ),
@@ -569,7 +583,10 @@ class PublishScheduler:
     async def _publish_item(self, platform: str, video_path: str, caption: Any) -> str:
         if platform == "youtube":
             from src.publishers.youtube_publisher import YoutubePublisher
-            return await YoutubePublisher(self.settings).upload_video(video_path, caption)
+            pub = YoutubePublisher(self.settings)
+            url = await pub.upload_video(video_path, caption)
+            self._last_publish_note = pub.format_comment_status_html(caption)
+            return url
         if platform == "tiktok":
             from src.publishers.tiktok_publisher import TiktokPublisher
             return await TiktokPublisher(self.settings).publish(video_path, caption)

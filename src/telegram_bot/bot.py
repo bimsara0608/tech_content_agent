@@ -60,6 +60,24 @@ async def _on_post_shutdown(application: Application) -> None:
                 pass
 
 
+async def _on_error(update: object, context) -> None:
+    """Log unhandled Telegram handler exceptions visibly and notify user safely."""
+    import html as _html
+
+    logger.error("Unhandled Telegram bot exception", exc_info=context.error)
+    try:
+        chat = getattr(update, "effective_chat", None)
+        if chat and context.bot:
+            err_preview = _html.escape(str(context.error or "Unknown error")[:300])
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text=f"⚠️ <b>Something went wrong:</b>\n<code>{err_preview}</code>",
+                parse_mode="HTML",
+            )
+    except Exception:
+        pass
+
+
 def start_bot(settings: Settings) -> None:
     """
     Initialize and start the Telegram bot in polling mode.
@@ -115,6 +133,7 @@ def start_bot(settings: Settings) -> None:
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     application.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, handle_video))
     application.add_handler(CallbackQueryHandler(handle_callback_query))
+    application.add_error_handler(_on_error)
 
     # 5. Start polling! 
     # This will constantly ask Telegram "Do you have new messages?" and trigger handlers automatically.

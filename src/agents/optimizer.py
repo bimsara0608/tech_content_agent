@@ -103,12 +103,16 @@ class StrategyOptimizerAgent:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.db_path = Path(settings.paths.db_file)
+        self._schema_ready = False
 
     def ensure_schema(self) -> None:
+        if self._schema_ready and self.db_path.exists():
+            return
         if not self.db_path.exists():
             init_database(self.db_path)
             run_v2_migration(self.db_path)
         run_phase2_migration(self.db_path)
+        self._schema_ready = True
 
     async def _set_metadata(self, key: str, value: Any) -> None:
         self.ensure_schema()

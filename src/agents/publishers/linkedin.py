@@ -10,12 +10,14 @@ from pydantic import BaseModel, Field
 
 from src.agents.editorial import StorySpec
 from src.agents.llm_client import LLMClient
+from src.agents.publishers import (
+    _URL_RE,
+    merge_official_url_into_first_comment,
+)
 from src.config import Settings
 from src.logger import get_logger
 
 logger = get_logger(__name__)
-
-_URL_RE = re.compile(r"https?://[^\s\)\]>\"']+", re.IGNORECASE)
 
 
 def extract_and_strip_urls(text: str) -> tuple[str, list[str]]:
@@ -50,8 +52,8 @@ class LinkedinCaption(BaseModel):
     first_comment: Optional[str] = Field(
         default=None,
         description=(
-            "Optional first comment containing any reference URL, source link, or technical follow-up "
-            "question so the main post keeps full algorithmic reach."
+            "Optional first comment containing the company/product's OFFICIAL website or product page URL "
+            "(NEVER an Instagram/TikTok/video reel URL) plus a brief technical follow-up question."
         ),
     )
 
@@ -60,8 +62,13 @@ def sanitize_linkedin_caption(
     caption: LinkedinCaption,
     source_url: Optional[str] = None,
     strip_urls: bool = True,
+    official_url: Optional[str] = None,
+    org_or_product: Optional[str] = None,
 ) -> LinkedinCaption:
-    """Ensure LinkedIn commentary stays free of outbound URLs, moving links into first_comment."""
+    """
+    Ensure LinkedIn commentary stays free of outbound URLs.
+    Populates `first_comment` using verified `official_url` (never social video links).
+    """
     commentary = (caption.commentary or "").strip()
     first_comment = (caption.first_comment or "").strip() or None
 
@@ -69,18 +76,23 @@ def sanitize_linkedin_caption(
     if strip_urls:
         commentary, extracted_urls = extract_and_strip_urls(commentary)
 
-    extra_links: list[str] = []
-    for url in extracted_urls + ([source_url] if source_url else []):
-        u = (url or "").strip()
-        if u and u not in extra_links and (not first_comment or u not in first_comment):
-            extra_links.append(u)
-
-    if extra_links:
-        link_block = "Original source / reference: " + " | ".join(extra_links)
-        if first_comment:
-            first_comment = f"{first_comment}\n\n{link_block}"
-        else:
-            first_comment = link_block
+    # Preserve direct legacy caller behavior only when `source_url` is explicitly passed without `official_url`.
+    if source_url and not official_url:
+        extra_links: list[str] = []
+        for url in extracted_urls + [source_url]:
+            u = (url or "").strip()
+            if u and u not in extra_links and (not first_comment or u not in first_comment):
+                extra_links.append(u)
+        if extra_links:
+            link_block = "Original source / reference: " + " | ".join(extra_links)
+            first_comment = f"{first_comment}\n\n{link_block}" if first_comment else link_block
+    else:
+        first_comment = merge_official_url_into_first_comment(
+            first_comment,
+            official_url=official_url,
+            extra_urls=extracted_urls,
+            org_or_product=org_or_product,
+        )
 
     return LinkedinCaption(
         title=(caption.title or "").strip(),
@@ -141,7 +153,18 @@ class LinkedinCaptionAgent:
             spec,
             source_platform=source_platform,
             source_author=source_author,
-            source_url=source_url,
+            source_url=None,
+        )
+        official_url = (
+            getattr(spec.research_report, "official_product_url", None)
+            if getattr(spec, "research_report", None)
+            else None
+        )
+        org_or_product = (
+            (getattr(spec.research_report, "official_creator_or_org", None) if getattr(spec, "research_report", None) else None)
+            or spec.attribution.original_organization
+            or spec.attribution.original_creator
+            or spec.topic
         )
         system_prompt = (
             f"You write concise, informative LinkedIn video posts for a personal engineering profile ({persona}).\n\n"
@@ -155,9 +178,11 @@ class LinkedinCaptionAgent:
             "- Summarize clearly what this technology/system offers: what it is, how it works, and the practical benefit it delivers.\n"
             "- Keep it SHORT and easy to scan: 45 to 75 words for the summary (2-3 crisp sentences, no rambling essay).\n"
             "- Plain text only — NEVER use markdown formatting like **bold** or *italics*.\n\n"
-            "3. ZERO EXTERNAL LINKS IN POST BODY (CRITICAL FOR REACH):\n"
+            "3. ZERO EXTERNAL LINKS IN POST BODY & OFFICIAL PAGE IN FIRST COMMENT (CRITICAL):\n"
             "- NEVER put http:// or https:// links inside `commentary` (LinkedIn suppresses posts with outbound URLs).\n"
-            "- Put any reference link or Source URL cleanly into `first_comment` along with a brief discussion prompt.\n\n"
+            "- In `first_comment`, include the company/product's Official Product/Company URL from Verified Web Research "
+            "(if provided) plus a short technical discussion question.\n"
+            "- NEVER put Instagram, TikTok, or YouTube video links inside `first_comment`, and NEVER guess/invent a URL.\n\n"
             "4. TOP PRIORITY — ORIGINAL OWNER CREDIT:\n"
             "- Always credit the original creator/organization from Verified Attribution.\n"
             "- Prioritize Original Creator / Original Organization over any reposter.\n"
@@ -185,6 +210,7 @@ class LinkedinCaptionAgent:
 
         user_prompt = (
             f"Verified Attribution (TOP PRIORITY FOR CREDIT):\n{attribution_context}\n\n"
+            f"Official Company / Product URL (for first_comment ONLY, if verified): {official_url or 'None found'}\n\n"
             f"Source Title (from owner metadata, if any):\n{source_title or 'N/A'}\n\n"
             f"Original Owner Caption / Post Text:\n{source_caption or 'N/A'}\n\n"
             f"{(research_context + chr(10) + chr(10)) if research_context else ''}"
@@ -203,7 +229,8 @@ class LinkedinCaptionAgent:
         )
         return sanitize_linkedin_caption(
             caption,
-            source_url=source_url,
+            official_url=official_url,
+            org_or_product=org_or_product,
             strip_urls=self.settings.publishing.linkedin.strip_urls_from_body,
         )
 
@@ -217,7 +244,7 @@ class LinkedinCaptionAgent:
             "1. Keep the body a concise summary of what the tech offers (45-75 words).\n"
             "2. Keep the video title closely aligned with the original owner's title (under 70 chars, no hashtags).\n"
             "3. ALWAYS preserve the 'Credit: ...' attribution to the original owners unless the user explicitly changes it.\n"
-            "4. Plain text only (no ** or *), NO outbound URLs in `commentary` (put links in `first_comment`), and 3-4 hashtags at the end."
+            "4. Plain text only (no ** or *), NO outbound URLs in `commentary`, preserve existing `first_comment` official page link unless instructed to change it, and 3-4 hashtags at the end."
         )
         user_prompt = (
             f"Current Title:\n{current_caption.title}\n\n"
@@ -230,6 +257,8 @@ class LinkedinCaptionAgent:
             user_prompt=user_prompt,
             response_model=LinkedinCaption,
         )
+        if not caption.first_comment:
+            caption.first_comment = current_caption.first_comment
         return sanitize_linkedin_caption(
             caption,
             strip_urls=self.settings.publishing.linkedin.strip_urls_from_body,
