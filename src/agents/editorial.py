@@ -1055,6 +1055,12 @@ class EditorialAgent:
           3. If neither is available, raise a clear error.
         """
         if video_path:
+            from pathlib import Path
+
+            if Path(video_path).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}:
+                img_dur = float(getattr(self.settings.video, "default_image_duration_sec", 20.0))
+                logger.info(f"[Editorial V2] Image/Title-Card source detected; using default duration: {img_dur:.1f}s")
+                return img_dur
             try:
                 duration = await get_video_duration(video_path)
                 logger.info(f"[Editorial V2] Duration from video file: {duration:.2f}s")

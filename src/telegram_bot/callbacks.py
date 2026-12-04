@@ -429,6 +429,174 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         else:
             await _safe_edit_message_text(query, msg, parse_mode="HTML", reply_markup=keyboard)
 
+    elif action == "scoutrefresh":
+        from datetime import datetime
+        from src.agents.scout import TrendScoutAgent
+        from src.scheduler.publish_scheduler import _get_zone
+
+        await _safe_edit_message_text(query, "🔭 Refreshing robotics, arXiv, GitHub & tech leads...")
+        scout = TrendScoutAgent(settings)
+        leads = await scout.scout_now()
+        local_date = datetime.now(_get_zone(settings.scheduling.timezone)).strftime("%Y-%m-%d")
+        digest_html, keyboard = scout.format_telegram_digest(leads, local_date)
+        await _safe_edit_message_text(
+            query,
+            text=digest_html,
+            parse_mode="HTML",
+            reply_markup=keyboard,
+            disable_web_page_preview=True,
+        )
+
+    elif action == "scoutskip":
+        from src.agents.scout import TrendScoutAgent
+
+        try:
+            lead_id = int(job_id)
+        except ValueError:
+            await _safe_edit_message_text(query, "⚠️ Invalid lead ID.")
+            return
+        await TrendScoutAgent(settings).update_lead_status(lead_id, "dismissed")
+        await context.bot.send_message(
+            chat_id=query.message.chat_id,
+            text=f"⏭️ Dismissed Trend Scout lead #{lead_id}.",
+        )
+
+    elif action == "scoutdraft":
+        import uuid
+        from pathlib import Path
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        from src.agents.scout import TrendScoutAgent
+        from src.media.renderer import VideoRenderer
+        from src.telegram_bot.handlers import clear_waiting_states
+
+        try:
+            lead_id = int(job_id)
+        except ValueError:
+            await _safe_edit_message_text(query, "⚠️ Invalid lead ID.")
+            return
+
+        scout = TrendScoutAgent(settings)
+        lead = await scout.get_lead(lead_id)
+        if not lead:
+            await context.bot.send_message(chat_id=query.message.chat_id, text="⚠️ Lead not found.")
+            return
+
+        clear_waiting_states(context.user_data)
+        corr_id = f"scout-{uuid.uuid4().hex[:8]}"
+
+        # 1. If lead points directly to a supported video URL, ingest via URLRouter first
+        if lead.media_type == "video":
+            try:
+                from src.adapters.router import router
+
+                adapter = router.get_adapter(lead.source_url)
+                new_job_id = await job_manager.create_job_from_url(
+                    lead.source_url, adapter.platform_name, query.message.chat_id, query.message.message_id, corr_id
+                )
+                await job_manager.update_job_state(new_job_id, JobState.INGESTING)
+                meta = await adapter.extract_metadata(lead.source_url)
+                await job_manager.save_extracted_metadata(new_job_id, meta)
+                await job_manager.update_job_state(new_job_id, JobState.SOURCE_READY)
+                await scout.update_lead_status(lead.id, "drafted", job_id=new_job_id)
+                context.user_data["waiting_for_insight"] = new_job_id
+                await context.bot.send_message(
+                    chat_id=query.message.chat_id,
+                    text=(
+                        f"🎬 <b>Drafting Scout Lead:</b> {html.escape(lead.title[:90])}\n\n"
+                        f"💡 Suggested pitch: <i>{html.escape(lead.pitch or '')}</i>\n\n"
+                        "Reply with your editorial angle/insight, or type <code>skip</code>."
+                    ),
+                    parse_mode="HTML",
+                )
+                return
+            except Exception as exc:
+                logger.warning(f"Scout video extraction fell back to title-card B-roll ({exc})")
+
+        # 2. Article / Paper / GitHub lead -> generate Title Card + optional og:image
+        assets_dir = Path(settings.paths.assets_dir)
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        card_path = assets_dir / f"scout_{lead.id}_card.png"
+        VideoRenderer(settings).generate_title_card_image(
+            output_path=card_path,
+            headline=lead.title,
+            badge=lead.source_kind.upper(),
+            subtitle=lead.pitch or lead.summary,
+        )
+        media_refs = [{"url": f"local://{card_path}", "type": "image"}]
+        og_img = await scout.extract_preview_image(lead.source_url)
+        if og_img:
+            media_refs.append({"url": og_img, "type": "image"})
+
+        new_job_id = await job_manager.create_job_from_scout_lead(
+            source_url=lead.source_url,
+            source_platform=lead.source_kind,
+            title=lead.title,
+            summary=lead.summary,
+            pitch=lead.pitch or "",
+            telegram_chat_id=query.message.chat_id,
+            media_refs=media_refs,
+            correlation_id=corr_id,
+        )
+        await scout.update_lead_status(lead.id, "drafted", job_id=new_job_id)
+        context.user_data[f"broll_refs_{new_job_id}"] = media_refs
+        context.user_data[f"pending_insight_{new_job_id}"] = lead.pitch
+
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✨ Auto-Draft (Title Card + Ken Burns)", callback_data=f"brolldone_{new_job_id}")],
+            [InlineKeyboardButton("🎞️ Add Clips / Photos (Multi-Clip)", callback_data=f"addbroll_{new_job_id}")],
+        ])
+        await context.bot.send_message(
+            chat_id=query.message.chat_id,
+            text=(
+                f"🎬 <b>Scout Draft Initialized</b> (<code>{new_job_id[-8:]}</code>)\n"
+                f"<b>Topic:</b> {html.escape(lead.title[:100])}\n"
+                f"🖼️ Prepared <b>{len(media_refs)}</b> visual asset(s) with Ken Burns motion.\n\n"
+                "Draft narration right away or attach extra video/photo clips first:"
+            ),
+            parse_mode="HTML",
+            reply_markup=keyboard,
+        )
+
+    elif action == "addbroll":
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        from src.telegram_bot.handlers import clear_waiting_states
+
+        clear_waiting_states(context.user_data, keep="waiting_for_broll")
+        context.user_data["waiting_for_broll"] = job_id
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Done — Draft Script", callback_data=f"brolldone_{job_id}")]
+        ])
+        await _safe_edit_message_text(
+            query,
+            text=(
+                f"🎞️ <b>Upload Multi-Clip B-Roll</b> (Job <code>{html.escape(job_id[-8:])}</code>)\n\n"
+                "Send 1 to 4 video clips or photos in chat, then tap <b>Done</b> when ready.\n"
+                "<i>(Or send /cancel to abort.)</i>"
+            ),
+            parse_mode="HTML",
+            reply_markup=keyboard,
+        )
+
+    elif action == "brolldone":
+        from src.telegram_bot.handlers import process_editorial_draft
+
+        if context.user_data.get("waiting_for_broll") == job_id:
+            context.user_data.pop("waiting_for_broll", None)
+        insight = context.user_data.pop(f"pending_insight_{job_id}", None)
+        await _safe_edit_message_text(
+            query,
+            text="🚀 <b>Starting Script &amp; Motion Render Prep...</b>",
+            parse_mode="HTML",
+        )
+        asyncio.create_task(
+            process_editorial_draft(
+                query.message.chat_id,
+                context,
+                job_id,
+                user_insight=insight,
+            )
+        )
+
     elif action.startswith("revise-caption-"):
         from src.telegram_bot.handlers import clear_waiting_states
 

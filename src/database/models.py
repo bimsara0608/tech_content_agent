@@ -85,6 +85,29 @@ CREATE TABLE IF NOT EXISTS agent_metadata (
 );
 """
 
+# Phase 2 Milestone 5 migration — Daily Trend Scout leads
+MIGRATION_PHASE2_SCOUT_SQL = """
+CREATE TABLE IF NOT EXISTS scout_leads (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    digest_date      TEXT NOT NULL,
+    source_kind      TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    summary          TEXT,
+    source_url       TEXT NOT NULL,
+    media_url        TEXT,
+    media_type       TEXT DEFAULT 'article',
+    score            REAL DEFAULT 0.0,
+    pitch            TEXT,
+    status           TEXT NOT NULL DEFAULT 'new',
+    job_id           TEXT REFERENCES content_jobs(id) ON DELETE SET NULL,
+    created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    UNIQUE(digest_date, source_url)
+);
+
+CREATE INDEX IF NOT EXISTS idx_scout_leads_date
+    ON scout_leads(digest_date, status);
+"""
+
 # V2 migration — adds columns without breaking existing data
 MIGRATION_V2_SQL = """
 -- Add video duration to content_jobs (editorial agent needs this)
@@ -496,6 +519,7 @@ def run_phase2_migration(db_path: str | Path) -> None:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(MIGRATION_PHASE2_SCHEDULER_SQL)
         conn.executescript(MIGRATION_PHASE2_ANALYTICS_SQL)
+        conn.executescript(MIGRATION_PHASE2_SCOUT_SQL)
         _apply_alter_statements(
             conn,
             [

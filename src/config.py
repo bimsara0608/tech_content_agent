@@ -160,6 +160,12 @@ class VideoConfig(BaseModel):
     enable_visual_hook: bool = True
     visual_hook_duration_sec: float = 2.5
     enable_loudnorm: bool = True
+    # B-Roll, Multi-Clip & Ken Burns motion (Milestone 5)
+    enable_ken_burns: bool = True
+    ken_burns_fps: int = 30
+    ken_burns_zoom_step: float = 0.0012
+    default_image_duration_sec: float = 20.0
+    clip_crossfade_sec: float = 0.35
 
 
 class BrandConfig(BaseModel):
@@ -299,6 +305,21 @@ class AnalyticsConfig(BaseModel):
     inject_learnings_into_prompts: bool = True
 
 
+class ScoutConfig(BaseModel):
+    """Daily Trend Scout Agent configuration (Phase 2 Milestone 5)."""
+    enabled: bool = True
+    daily_hour: int = 8
+    daily_minute: int = 0
+    poll_interval_seconds: int = 600
+    max_ideas: int = 3
+    topics: list[str] = Field(
+        default_factory=lambda: ["robotics", "mechatronics", "drones", "physical ai", "engineering hardware"]
+    )
+    arxiv_categories: list[str] = Field(default_factory=lambda: ["cs.RO"])
+    youtube_channel_ids: list[str] = Field(default_factory=list)
+    max_items_per_source: int = 8
+
+
 class LLMSettings(BaseModel):
     """Configuration for the LLM API (OpenAI compatible)."""
     base_url: str = "https://api.groq.com/openai/v1"
@@ -329,6 +350,7 @@ class Settings(BaseModel):
     review: ReviewConfig = Field(default_factory=ReviewConfig)
     jobs: JobsConfig = Field(default_factory=JobsConfig)
     analytics: AnalyticsConfig = Field(default_factory=AnalyticsConfig)
+    scout: ScoutConfig = Field(default_factory=ScoutConfig)
 
     # --- Secrets (loaded from .env) ---
     telegram_bot_token: str = ""

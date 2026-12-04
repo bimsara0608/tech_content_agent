@@ -73,9 +73,17 @@ class AssetManager:
                     
         if not media_url:
             raise ValueError(f"No usable media found in references for Job {job_id}")
-            
+
+        if media_url.startswith("local://"):
+            local_p = media_url[len("local://"):]
+            if not Path(local_p).exists():
+                raise ValueError(f"Local asset not found: {local_p}")
+            return local_p, media_type
+
         # Determine extension based on type
-        ext = ".mp4" if media_type == "video" else ".jpg"
+        ext = ".mp4" if media_type == "video" else Path(media_url.split("?", 1)[0]).suffix or ".jpg"
+        if ext.lower() not in (".mp4", ".mov", ".jpg", ".jpeg", ".png", ".webp"):
+            ext = ".mp4" if media_type == "video" else ".jpg"
         output_path = self.assets_dir / f"{job_id}_source{ext}"
         
         # 2. Download from Telegram if it's a fallback video
@@ -129,3 +137,60 @@ class AssetManager:
             
         logger.info(f"Successfully downloaded source media to {output_path.name}")
         return str(output_path), media_type
+
+    async def fetch_all_source_media(self, job_id: str, max_clips: int = 4) -> list[tuple[str, str]]:
+        """
+        Download or resolve up to `max_clips` media assets referenced by `source_media_refs`
+        for multi-clip B-roll rendering. Falls back to primary `fetch_source_media` when single.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                "SELECT source_media_refs FROM content_jobs WHERE id = ?",
+                (job_id,),
+            )
+            row = await cursor.fetchone()
+
+        if not row or not row["source_media_refs"]:
+            return []
+
+        refs = json.loads(row["source_media_refs"]) or []
+        if len(refs) <= 1:
+            path, mtype = await self.fetch_source_media(job_id)
+            return [(path, mtype)]
+
+        resolved: list[tuple[str, str]] = []
+        for idx, ref in enumerate(refs[:max_clips]):
+            murl = (ref.get("url") or "").strip()
+            mtype = ref.get("type") or "image"
+            if not murl:
+                continue
+            if murl.startswith("local://"):
+                local_p = murl[len("local://"):]
+                if Path(local_p).exists():
+                    resolved.append((local_p, mtype))
+                continue
+
+            ext = ".mp4" if mtype == "video" else (Path(murl.split("?", 1)[0]).suffix or ".jpg")
+            if ext.lower() not in (".mp4", ".mov", ".jpg", ".jpeg", ".png", ".webp"):
+                ext = ".mp4" if mtype == "video" else ".jpg"
+            out_path = self.assets_dir / f"{job_id}_broll_{idx}{ext}"
+            if murl.startswith("telegram://") and self.context:
+                file_id = murl.replace("telegram://", "")
+                tg_file = await self.context.bot.get_file(file_id)
+                await tg_file.download_to_drive(custom_path=out_path)
+                resolved.append((str(out_path), mtype))
+            elif murl.startswith("http"):
+                try:
+                    async with httpx.AsyncClient(timeout=45.0, follow_redirects=True) as client:
+                        resp = await client.get(murl)
+                        resp.raise_for_status()
+                        out_path.write_bytes(resp.content)
+                    resolved.append((str(out_path), mtype))
+                except Exception as exc:
+                    logger.warning(f"Skipping unreachable B-roll asset {murl}: {exc}")
+
+        if not resolved:
+            path, mtype = await self.fetch_source_media(job_id)
+            return [(path, mtype)]
+        return resolved

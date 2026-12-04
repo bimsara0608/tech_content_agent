@@ -12,10 +12,11 @@ Send a link from YouTube, TikTok, Instagram, Facebook, or LinkedIn (or upload a 
 - **Live Web Research Grounding** — Automatically searches the web (`ddgs` zero-key search, or Gemini API Google Search Grounding when `GEMINI_API_KEY` is set) before drafting scripts to pull verified specs, manufacturer names, and capabilities.
 - **Duration-aware Editorial Agent (V2/V3)** — Generates structured stories, first-3-second scroll-stopping hook banners, and word-timed scripts tailored to the source video's length using any OpenAI-compatible LLM endpoint (**Groq Cloud**, **Local Ollama**, **Gemini**, or **OpenAI**), with automatic JSON retries, model fallback, and natural-language revisions.
 - **Interactive TTS Narration** — Synthesizes voiceovers via `edge-tts` with live voice switching directly inside Telegram (`Steffan`, `Christopher`, `Michelle`, `Ryan`, `Sonia`, `William`).
-- **FFmpeg Rendering & Loudnorm** — Mixes narration with ducked original audio, normalizes loudness to `-14 LUFS` (`loudnorm`), burns in dynamic captions and 2.5s top hook banners using `brand/font.ttf`, and preserves landscape/portrait framing cleanly.
+- **FFmpeg Rendering & Loudnorm** — Mixes narration with ducked original audio, normalizes loudness to `-14 LUFS` (`loudnorm`), burns in dynamic captions and 2.5s top hook banners using `brand/font.ttf`, generates dark-slate Title Cards, animates still images with Ken Burns zoom/pan, and stitches multi-clip B-roll sequences with smooth crossfades.
 - **Automated QA Review Engine (`src/review/`)** — Executes Gates A–D (source integrity, editorial originality/anti-hype check, `ffprobe` SAR/resolution + `volumedetect` loudness check, and platform compliance) before presenting the video preview.
 - **Smart Publish Scheduler & SEO Publishers** — Generates front-loaded SEO titles + search tags for **YouTube Shorts** (`publishAt`), zero-link bodies + automatic first comment links for **LinkedIn**, and configurable **TikTok** `inbox` or `direct` mode, with `/queue` management.
 - **Analytics Ingestion & Self-Improving Loop (`src/analytics/`, `src/agents/optimizer.py`)** — Tracks checkpoint analytics (`T+6h`, `T+24h`, `T+72h`, `T+7d`), sends 1-tap LinkedIn metric check-ins (`/logstats`), delivers weekly Monday digests (`/analytics`), and feeds top-performing hooks/timings back into future prompts.
+- **Daily Trend Scout (`src/agents/scout.py`)** — Scans arXiv (`cs.RO`), GitHub, Hacker News, and optional YouTube RSS channels daily, delivering top ranked video ideas to Telegram (`/scout`) with 1-tap Draft + multi-clip B-roll support.
 - **Human-in-the-loop Publishing** — Uploads to **YouTube Shorts**, **TikTok**, and **LinkedIn** only after explicit approval.
 - **SQLite Provenance Tracking** — Tracks every job, state transition, revision, and asset locally in `data/db/tech_content_agent.db`.
 
@@ -196,7 +197,8 @@ Credentials and OAuth tokens are **never stored in Git**. On a new PC, run these
 | `/queue` | View upcoming scheduled posts across platforms with cancel buttons |
 | `/analytics` | View performance digest, platform stats, and learned optimization rules |
 | `/logstats` | Log LinkedIn post impressions, reactions, and comments manually |
-| `/cancel` | Cancel an active manual-fallback, schedule, or metrics input flow |
+| `/scout` | Scan robotics/engineering feeds on demand and pick 1-tap Draft leads |
+| `/cancel` | Cancel an active manual-fallback, schedule, metrics, or B-roll input flow |
 
 ---
 

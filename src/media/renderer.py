@@ -274,6 +274,245 @@ class VideoRenderer:
         await self._run_command(concat_cmd)
         return str(merged_audio_path)
 
+    def _build_ken_burns_vf(
+        self,
+        out_w: int,
+        out_h: int,
+        duration_sec: float,
+        motion: str = "zoom_in",
+    ) -> str:
+        """
+        Build a smooth 2x-supersampled FFmpeg Ken Burns zoompan filter chain
+        turning a still image into an animated motion clip at `ken_burns_fps`.
+        """
+        fps = max(15, int(getattr(self.settings.video, "ken_burns_fps", 30)))
+        step = float(getattr(self.settings.video, "ken_burns_zoom_step", 0.0012))
+        frames = max(2, int(round(max(0.5, duration_sec) * fps)))
+        up_w, up_h = out_w * 2, out_h * 2
+
+        if motion == "zoom_out":
+            zp = (
+                f"zoompan=z='max(1.18-{step:.5f}*on\\,1.0)':"
+                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            )
+        elif motion == "pan_right":
+            zp = (
+                f"zoompan=z='1.12':"
+                f"x='(iw-iw/zoom)*(on/{frames})':y='ih/2-(ih/zoom/2)'"
+            )
+        elif motion == "pan_left":
+            zp = (
+                f"zoompan=z='1.12':"
+                f"x='(iw-iw/zoom)*(1-on/{frames})':y='ih/2-(ih/zoom/2)'"
+            )
+        else:
+            zp = (
+                f"zoompan=z='min(zoom+{step:.5f}\\,1.18)':"
+                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            )
+
+        return (
+            f"scale={up_w}:{up_h}:force_original_aspect_ratio=increase,"
+            f"crop={up_w}:{up_h},"
+            f"{zp}:d={frames}:s={out_w}x{out_h}:fps={fps},"
+            f"setsar=1,format=yuv420p"
+        )
+
+    def generate_title_card_image(
+        self,
+        output_path: str | Path,
+        headline: str,
+        badge: str = "TECH BRIEF",
+        subtitle: str | None = None,
+        width: int = 1080,
+        height: int = 1920,
+    ) -> str:
+        """Generate a clean branded dark-slate PNG title card for article/repo/paper leads."""
+        from PIL import Image, ImageDraw, ImageFont
+
+        out_path = Path(output_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        img = Image.new("RGB", (width, height), color=(16, 24, 40))
+        draw = ImageDraw.Draw(img)
+
+        # Subtle engineering grid lines + accent header bar
+        for gx in range(0, width, 90):
+            draw.line([(gx, 0), (gx, height)], fill=(28, 39, 58), width=1)
+        for gy in range(0, height, 90):
+            draw.line([(0, gy), (width, gy)], fill=(28, 39, 58), width=1)
+        draw.rectangle([(80, int(height * 0.24)), (width - 80, int(height * 0.24) + 8)], fill=(233, 69, 96))
+
+        try:
+            badge_font = ImageFont.truetype(str(self.font_path), 34)
+            sub_font = ImageFont.truetype(str(self.font_path), 32)
+        except Exception:
+            badge_font = ImageFont.load_default()
+            sub_font = ImageFont.load_default()
+
+        # Badge pill
+        clean_badge = _normalize_drawtext(badge.upper())
+        draw.rectangle([(80, int(height * 0.20)), (80 + max(240, len(clean_badge) * 24), int(height * 0.20) + 54)], fill=(233, 69, 96))
+        draw.text((100, int(height * 0.20) + 10), clean_badge, font=badge_font, fill=(255, 255, 255))
+
+        # Fitted wrapped headline
+        clean_headline = _normalize_drawtext(headline or "Tech & Robotics Brief")
+        wrapped, hl_size = _fit_text_layout(
+            clean_headline,
+            font_path=self.font_path,
+            max_width_px=width - 160,
+            target_font_size=72,
+            min_font_size=34,
+            max_lines=5,
+        )
+        try:
+            hl_font = ImageFont.truetype(str(self.font_path), hl_size)
+        except Exception:
+            hl_font = badge_font
+
+        y_cursor = int(height * 0.29)
+        for line in wrapped.splitlines():
+            draw.text((80, y_cursor), line, font=hl_font, fill=(255, 255, 255))
+            y_cursor += int(hl_size * 1.32)
+
+        if subtitle:
+            clean_sub, _ = _fit_text_layout(
+                _normalize_drawtext(subtitle),
+                font_path=self.font_path,
+                max_width_px=width - 160,
+                target_font_size=34,
+                min_font_size=22,
+                max_lines=3,
+            )
+            sub_y = max(y_cursor + 40, int(height * 0.62))
+            for line in clean_sub.splitlines():
+                draw.text((80, sub_y), line, font=sub_font, fill=(180, 196, 218))
+                sub_y += 44
+
+        img.save(out_path, format="PNG")
+        return str(out_path)
+
+    async def assemble_broll_sequence(
+        self,
+        plan: RenderPlan,
+        out_w: int = 1080,
+        out_h: int = 1920,
+    ) -> str:
+        """
+        Normalize mixed video/image B-roll clips (with Ken Burns motion on images)
+        and stitch them with smooth crossfades into a single intermediate MP4.
+        """
+        clips = list(plan.media_clips or [])
+        if not clips:
+            raise ValueError("assemble_broll_sequence requires at least one MediaClipSpec")
+
+        fps = max(15, int(getattr(self.settings.video, "ken_burns_fps", 30)))
+        fade_sec = max(0.0, float(getattr(self.settings.video, "clip_crossfade_sec", 0.35)))
+        total_dur = max(2.0, float(plan.total_duration_sec or 20.0))
+
+        # Account for xfade overlaps when computing each clip's rendered duration
+        n = len(clips)
+        use_xfade = fade_sec > 0.05 and n > 1 and (total_dur / n) > (fade_sec * 2.5)
+        overlap_total = fade_sec * (n - 1) if use_xfade else 0.0
+        target_sum = total_dur + overlap_total
+
+        motions = ("zoom_in", "pan_right", "zoom_out", "pan_left")
+        temp_segments: list[Path] = []
+        seg_durations: list[float] = []
+        broll_out = self.renders_dir / f"{plan.job_id}_broll.mp4"
+
+        try:
+            for idx, clip in enumerate(clips):
+                seg_dur = float(clip.duration_sec) if clip.duration_sec and clip.duration_sec > 0 else (target_sum / n)
+                seg_dur = max(1.0, seg_dur)
+                seg_path = self.renders_dir / f"{plan.job_id}_seg_{idx}.mp4"
+                temp_segments.append(seg_path)
+                seg_durations.append(seg_dur)
+
+                if clip.media_type == "image":
+                    motion = clip.motion or motions[idx % len(motions)]
+                    vf = self._build_ken_burns_vf(out_w, out_h, seg_dur, motion=motion)
+                    cmd = [
+                        "ffmpeg", "-y",
+                        "-i", str(clip.path),
+                        "-t", f"{seg_dur:.2f}",
+                        "-vf", vf,
+                        "-an",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                        str(seg_path),
+                    ]
+                else:
+                    vf = (
+                        f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
+                        f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,"
+                        f"fps={fps},setsar=1,format=yuv420p"
+                    )
+                    cmd = [
+                        "ffmpeg", "-y",
+                        "-stream_loop", "-1",
+                        "-i", str(clip.path),
+                        "-t", f"{seg_dur:.2f}",
+                        "-vf", vf,
+                        "-an",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                        str(seg_path),
+                    ]
+                await self._run_command(cmd)
+
+            if n == 1:
+                temp_segments[0].replace(broll_out)
+                return str(broll_out)
+
+            if use_xfade:
+                inputs: list[str] = []
+                for seg_p in temp_segments:
+                    inputs.extend(["-i", str(seg_p)])
+                fc_parts: list[str] = []
+                last_label = "[0:v]"
+                cum_dur = seg_durations[0]
+                for idx in range(1, n):
+                    offset = max(0.2, cum_dur - fade_sec)
+                    out_label = f"[v{idx}]" if idx < n - 1 else "[vout]"
+                    fc_parts.append(
+                        f"{last_label}[{idx}:v]xfade=transition=fade:duration={fade_sec:.2f}:offset={offset:.2f}{out_label}"
+                    )
+                    last_label = out_label
+                    cum_dur = offset + seg_durations[idx]
+                stitch_cmd = [
+                    "ffmpeg", "-y",
+                    *inputs,
+                    "-filter_complex", ";".join(fc_parts),
+                    "-map", "[vout]",
+                    "-t", f"{total_dur:.2f}",
+                    "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+                    str(broll_out),
+                ]
+                await self._run_command(stitch_cmd)
+            else:
+                broll_list = self.renders_dir / f"{plan.job_id}_broll_concat.txt"
+                broll_list.write_text(
+                    "\n".join(f"file '{p.absolute().as_posix()}'" for p in temp_segments),
+                    encoding="utf-8",
+                )
+                concat_cmd = [
+                    "ffmpeg", "-y",
+                    "-f", "concat", "-safe", "0",
+                    "-i", str(broll_list),
+                    "-t", f"{total_dur:.2f}",
+                    "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+                    str(broll_out),
+                ]
+                await self._run_command(concat_cmd)
+                broll_list.unlink(missing_ok=True)
+
+            return str(broll_out)
+        finally:
+            for p in temp_segments:
+                if p.exists():
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
     async def render(self, plan: RenderPlan) -> str:
         """
         Executes FFmpeg to render the final video.
@@ -378,14 +617,38 @@ class VideoRenderer:
 
         drawtext_chain = ",".join(drawtext_filters)
 
-        # ── Step 3: Build orientation-aware video filter chain ─────────────────
+        # ── Step 3: Resolve source visuals (multi-clip B-roll / single image Ken Burns / video) ─
+        render_source_path = str(plan.source_media_path)
+        render_media_type = plan.source_media_type
+        broll_temp_path: Path | None = None
+
+        if len(getattr(plan, "media_clips", None) or []) >= 2:
+            render_source_path = await self.assemble_broll_sequence(plan, out_w=out_w, out_h=out_h)
+            render_media_type = "video"
+            broll_temp_path = Path(render_source_path)
+
+        # ── Step 4: Build orientation-aware video filter chain ─────────────────
         is_landscape = (
             plan.source_width > 0
             and plan.source_height > 0
             and plan.source_width > plan.source_height
+            and not broll_temp_path
+        )
+        use_ken_burns_single = (
+            render_media_type == "image"
+            and bool(getattr(self.settings.video, "enable_ken_burns", True))
         )
 
-        if is_landscape:
+        if use_ken_burns_single:
+            filters = [
+                self._build_ken_burns_vf(
+                    out_w,
+                    out_h,
+                    duration_sec=max(1.0, float(plan.total_duration_sec or 5.0)),
+                    motion="zoom_in",
+                )
+            ]
+        elif is_landscape:
             # Landscape video: preserve original display aspect ratio with square
             # pixels (setsar=1) and even dimensions for H.264, without letterboxing.
             logger.info(
@@ -410,16 +673,21 @@ class VideoRenderer:
             filters.append(drawtext_chain)
         video_filter_chain = ",".join(filters)
 
-        # ── Step 3: Decide audio strategy and build the render command ────────
-        is_video_source = plan.source_media_type == "video"
+        # ── Step 5: Decide audio strategy and build the render command ────────
+        is_video_source = render_media_type == "video"
         use_ducking = (
             is_video_source
+            and not broll_temp_path
             and self.settings.video.enable_background_audio
         )
         bg_vol = self.settings.video.background_audio_volume
 
         if is_video_source:
             loop_flag = ["-stream_loop", "-1"]
+        elif use_ken_burns_single:
+            # zoompan generates d=total_frames directly from a single still input;
+            # passing -loop 1 alongside zoompan would multiply frames exponentially.
+            loop_flag = []
         else:
             loop_flag = ["-loop", "1"]
 
@@ -427,7 +695,7 @@ class VideoRenderer:
         if use_loudnorm:
             has_signal = await self._has_audible_audio(str(merged_audio_path))
             if not has_signal and use_ducking:
-                has_signal = await self._has_audible_audio(str(plan.source_media_path))
+                has_signal = await self._has_audible_audio(render_source_path)
             if not has_signal:
                 logger.info("Skipping loudnorm for pure-silence audio input to prevent AAC NaN frames.")
                 use_loudnorm = False
@@ -435,7 +703,7 @@ class VideoRenderer:
         if use_ducking:
             render_cmd = self._build_ducked_cmd(
                 loop_flag=loop_flag,
-                source_path=str(plan.source_media_path),
+                source_path=render_source_path,
                 tts_path=str(merged_audio_path),
                 output_path=str(final_video_path),
                 duration=plan.total_duration_sec,
@@ -450,7 +718,7 @@ class VideoRenderer:
         else:
             render_cmd = self._build_tts_only_cmd(
                 loop_flag=loop_flag,
-                source_path=str(plan.source_media_path),
+                source_path=render_source_path,
                 tts_path=str(merged_audio_path),
                 output_path=str(final_video_path),
                 duration=plan.total_duration_sec,
@@ -462,7 +730,14 @@ class VideoRenderer:
                 f"for {plan.total_duration_sec:.2f}s..."
             )
 
-        await self._run_command(render_cmd)
+        try:
+            await self._run_command(render_cmd)
+        finally:
+            if broll_temp_path and broll_temp_path.exists():
+                try:
+                    broll_temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         # ── Fallback: if ducking failed (e.g. video had no audio track), ──────
         # we would have already raised. But in case the caller wants to be

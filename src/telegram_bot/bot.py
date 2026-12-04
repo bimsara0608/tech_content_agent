@@ -47,10 +47,22 @@ async def _on_post_init(application: Application) -> None:
     else:
         logger.info("AnalyticsCollector disabled in settings.")
 
+    if settings.scout.enabled:
+        from src.agents.scout import TrendScoutAgent
+
+        scout = TrendScoutAgent(settings)
+        scout.ensure_schema()
+        application.bot_data["scout_agent"] = scout
+        application.bot_data["scout_task"] = asyncio.create_task(
+            scout.run_worker_loop(bot=application.bot)
+        )
+    else:
+        logger.info("TrendScout disabled in settings.")
+
 
 async def _on_post_shutdown(application: Application) -> None:
     """Gracefully stop background workers on bot exit."""
-    for key in ("scheduler_task", "analytics_task"):
+    for key in ("scheduler_task", "analytics_task", "scout_task"):
         task = application.bot_data.get(key)
         if task and not task.done():
             task.cancel()
@@ -120,6 +132,7 @@ def start_bot(settings: Settings) -> None:
         queue_command,
         analytics_command,
         logstats_command,
+        scout_command,
     )
     from src.telegram_bot.callbacks import handle_callback_query
     
@@ -129,9 +142,10 @@ def start_bot(settings: Settings) -> None:
     application.add_handler(CommandHandler("queue", queue_command))
     application.add_handler(CommandHandler("analytics", analytics_command))
     application.add_handler(CommandHandler("logstats", logstats_command))
+    application.add_handler(CommandHandler("scout", scout_command))
     application.add_handler(CommandHandler("cancel", cancel_command))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    application.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, handle_video))
+    application.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO | filters.PHOTO, handle_video))
     application.add_handler(CallbackQueryHandler(handle_callback_query))
     application.add_error_handler(_on_error)
 

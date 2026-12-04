@@ -132,3 +132,66 @@ class JobManager:
                 logger.info(f"Saved fallback video for Job {job_id}")
                 
             await db.commit()
+
+    async def create_job_from_scout_lead(
+        self,
+        source_url: str,
+        source_platform: str,
+        title: str,
+        summary: str,
+        pitch: str,
+        telegram_chat_id: int,
+        media_refs: list[dict],
+        correlation_id: str,
+    ) -> str:
+        """Create a pre-populated SOURCE_READY ContentJob from a Trend Scout lead."""
+        job_id = str(uuid.uuid4())
+        now = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+        caption_parts = [title.strip()]
+        if summary:
+            caption_parts.append(summary.strip())
+        if pitch:
+            caption_parts.append(f"Suggested angle: {pitch.strip()}")
+        caption = "\n\n".join(caption_parts)
+        meta_json = json.dumps({"title": title, "official_url": source_url})
+        media_json = json.dumps(media_refs)
+
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                INSERT INTO content_jobs (
+                    id, source_url, source_platform, source_author,
+                    source_caption, source_metadata, source_media_refs,
+                    extraction_status, current_state, telegram_chat_id,
+                    correlation_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'success', ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    source_url,
+                    source_platform,
+                    source_platform.upper(),
+                    caption,
+                    meta_json,
+                    media_json,
+                    JobState.SOURCE_READY.value,
+                    telegram_chat_id,
+                    correlation_id,
+                    now,
+                    now,
+                ),
+            )
+            await db.commit()
+
+        logger.info(f"Created ContentJob {job_id} from Scout lead ({source_platform})")
+        return job_id
+
+    async def save_broll_media_refs(self, job_id: str, media_refs: list[dict]) -> None:
+        """Persist multi-clip B-roll media references (`[{url, type}, ...]`) for a job."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "UPDATE content_jobs SET source_media_refs = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(media_refs), datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), job_id),
+            )
+            await db.commit()
+        logger.info(f"Saved {len(media_refs)} B-roll asset reference(s) for Job {job_id}")

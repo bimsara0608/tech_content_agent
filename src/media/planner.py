@@ -10,7 +10,7 @@ import asyncio
 import json
 import subprocess
 from typing import Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from src.logger import get_logger
 from src.config import Settings
@@ -27,6 +27,15 @@ class RenderCue(BaseModel):
     end_time_sec: float
     duration_sec: float
 
+
+class MediaClipSpec(BaseModel):
+    """Single visual segment (video or image) in a multi-clip B-roll timeline."""
+    path: str
+    media_type: str = "video"   # "video" or "image"
+    duration_sec: Optional[float] = None
+    motion: str = "zoom_in"     # "zoom_in", "zoom_out", "pan_right", "pan_left"
+
+
 class RenderPlan(BaseModel):
     """The complete blueprint for FFmpeg to render the video."""
     job_id: str
@@ -39,6 +48,7 @@ class RenderPlan(BaseModel):
     source_width: int = 0                 # Pixel width of source video (0 = unknown)
     source_height: int = 0                # Pixel height of source video (0 = unknown)
     visual_hook_banner: Optional[str] = None  # 3-6 word hook banner shown at t=0..2.5s
+    media_clips: list[MediaClipSpec] = Field(default_factory=list)
 
 
 class ShotPlanner:
@@ -152,6 +162,7 @@ class ShotPlanner:
         media_type: str,
         source_duration_sec: float = 0.0,
         loop_count: int = 1,
+        media_clips: Optional[list[MediaClipSpec]] = None,
     ) -> RenderPlan:
         """
         Calculates the start and end time of every script segment.
@@ -199,7 +210,8 @@ class ShotPlanner:
             
         # Detect video dimensions for orientation-aware rendering
         source_width, source_height = 0, 0
-        if media_type == "video":
+        resolved_clips = list(media_clips or [])
+        if media_type == "video" and len(resolved_clips) <= 1:
             source_width, source_height = await self.get_video_dimensions(source_media_path)
             logger.info(f"Source video dimensions: {source_width}x{source_height}")
         
@@ -214,6 +226,7 @@ class ShotPlanner:
             source_width=source_width,
             source_height=source_height,
             visual_hook_banner=getattr(spec, "visual_hook_banner", None),
+            media_clips=resolved_clips,
         )
         
         logger.info(

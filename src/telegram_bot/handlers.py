@@ -25,6 +25,7 @@ _WAITING_STATE_KEYS = (
     "waiting_for_narration_end",
     "waiting_for_linkedin_metrics",
     "waiting_for_first_comment",
+    "waiting_for_broll",
 )
 
 
@@ -64,7 +65,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "👋 Welcome to Tech Content Agent!\n\n"
         "I am your personal AI video production & publishing assistant.\n"
         "Paste a link from Facebook, Instagram, LinkedIn, TikTok, or YouTube to start.\n"
-        "Commands: /status · /history · /queue · /analytics · /logstats · /cancel"
+        "Commands: /status · /history · /queue · /analytics · /logstats · /scout · /cancel"
     )
     await update.message.reply_text(welcome_message)
 
@@ -364,18 +365,56 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle video uploads for the manual fallback flow."""
+    """Handle video or photo uploads for multi-clip B-roll or manual fallback flow."""
     user_id = update.effective_user.id
     authorized_users: list[int] = context.bot_data.get("authorized_users", [])
     
     if user_id not in authorized_users:
         return
-        
+
+    # 1. Check multi-clip B-roll collection mode first
+    if broll_job := context.user_data.get("waiting_for_broll"):
+        settings = context.bot_data.get("settings")
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        from src.telegram_bot.job_manager import JobManager
+
+        if getattr(update.message, "video", None):
+            file_id = update.message.video.file_id
+            mtype = "video"
+        elif getattr(update.message, "document", None):
+            file_id = update.message.document.file_id
+            mtype = "video"
+        elif getattr(update.message, "photo", None):
+            file_id = update.message.photo[-1].file_id
+            mtype = "image"
+        else:
+            return
+
+        refs = list(context.user_data.get(f"broll_refs_{broll_job}") or [])
+        # Keep any pre-generated title card only if user adds secondary B-roll after it,
+        # or append cleanly up to 4 clips.
+        refs.append({"url": f"telegram://{file_id}", "type": mtype})
+        context.user_data[f"broll_refs_{broll_job}"] = refs
+        await JobManager(settings).save_broll_media_refs(broll_job, refs)
+
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"✅ Done ({len(refs)} clip(s)) — Draft Script", callback_data=f"brolldone_{broll_job}")]
+        ])
+        await update.message.reply_text(
+            f"🎞️ Added {mtype} clip #{len(refs)}. Send another clip/photo (up to 4 total) or tap Done below.",
+            reply_markup=keyboard,
+        )
+        return
+
     active_job = context.user_data.get("active_fallback_job")
     needs = context.user_data.get("fallback_needs", {})
     
     if not active_job:
-        await update.message.reply_text("I received a video, but I wasn't expecting one. Please paste a URL first!")
+        await update.message.reply_text("I received media, but I wasn't expecting it. Please paste a URL or use /scout first!")
+        return
+
+    if not getattr(update.message, "video", None) and not getattr(update.message, "document", None):
+        await update.message.reply_text("Please send a video file for manual fallback.")
         return
         
     if needs.get("video"):
@@ -464,6 +503,7 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     li_metrics_pending = context.user_data.pop("waiting_for_linkedin_metrics", None)
     fc_pending = context.user_data.pop("waiting_for_first_comment", None)
     rev_pending = context.user_data.pop("waiting_for_revision", None)
+    broll_pending = context.user_data.pop("waiting_for_broll", None)
 
     if active_job:
         settings = context.bot_data.get("settings")
@@ -485,6 +525,8 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await update.message.reply_text("🚫 Cancelled first comment editing.")
     elif rev_pending:
         await update.message.reply_text("🚫 Cancelled revision input.")
+    elif broll_pending:
+        await update.message.reply_text("🚫 Cancelled B-roll clip upload.")
     else:
         await update.message.reply_text("Nothing to cancel right now!")
 
@@ -655,6 +697,31 @@ async def logstats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     msg, keyboard = await build_logstats_prompt_payload(settings, context.user_data, limit=5)
     await update.message.reply_text(msg, parse_mode="HTML", reply_markup=keyboard)
+
+
+async def scout_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Scan free robotics/tech feeds on demand and present top ranked video ideas."""
+    user_id = update.effective_user.id
+    authorized_users: list[int] = context.bot_data.get("authorized_users", [])
+    if user_id not in authorized_users:
+        return
+
+    settings = context.bot_data.get("settings")
+    from datetime import datetime
+    from src.agents.scout import TrendScoutAgent
+    from src.scheduler.publish_scheduler import _get_zone
+
+    status_msg = await update.message.reply_text("🔭 Scanning robotics, arXiv, GitHub & tech feeds...")
+    scout = TrendScoutAgent(settings)
+    leads = await scout.scout_now()
+    local_date = datetime.now(_get_zone(settings.scheduling.timezone)).strftime("%Y-%m-%d")
+    digest_html, keyboard = scout.format_telegram_digest(leads, local_date)
+    await status_msg.edit_text(
+        digest_html,
+        parse_mode="HTML",
+        reply_markup=keyboard,
+        disable_web_page_preview=True,
+    )
 
 
 async def restore_model_task(settings, original_model: str, delay_sec: float, bot, chat_id: int):
@@ -1041,13 +1108,18 @@ async def process_audio_pipeline(
     try:
         await job_manager.update_job_state(job_id, JobState.MEDIA_PLANNING)
         
-        # 1. Reuse the pre-downloaded media if available (editorial already fetched it)
+        # 1. Reuse the pre-downloaded media if available, and gather any multi-clip B-roll
+        asset_manager = AssetManager(settings, context)
+        all_assets = await asset_manager.fetch_all_source_media(job_id, max_clips=4)
         cached = context.user_data.get(f"source_media_{job_id}")
-        if cached:
+        if len(all_assets) >= 2:
+            source_media_path, media_type = all_assets[0]
+        elif cached:
             source_media_path, media_type = cached
             logger.info(f"Reusing cached source media: {source_media_path}")
+        elif all_assets:
+            source_media_path, media_type = all_assets[0]
         else:
-            asset_manager = AssetManager(settings, context)
             source_media_path, media_type = await asset_manager.fetch_source_media(job_id)
         
         # 2. Get latest StorySpec (which now includes narration timing + loop_count)
@@ -1116,11 +1188,15 @@ async def process_audio_pipeline(
         await status_msg.edit_text(
             "🎬 **Media Pipeline**\n\n⏱️ Calculating Timestamps...", parse_mode="Markdown"
         )
+        from src.media.planner import MediaClipSpec
+
+        media_clips = [MediaClipSpec(path=p, media_type=t) for p, t in all_assets] if len(all_assets) >= 2 else []
         planner = ShotPlanner(settings)
         plan = await planner.build_plan(
             job_id, spec, audio_results, source_media_path, media_type,
             source_duration_sec=source_duration,
             loop_count=loop_count,
+            media_clips=media_clips,
         )
         
         # 6. Build Audio Preview
